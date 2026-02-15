@@ -1,0 +1,21 @@
+services:
+  picky:
+    build: .
+    container_name: picky
+    restart: always
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc:/host/etc:ro
+      - /var/log:/host/var/log:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./config.yaml:/app/config.yaml
+    environment:
+      - TZ=Asia/Seoul
+      - HOST_PROC=/host/proc
+      - HOST_SYS=/host/sys
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 128M

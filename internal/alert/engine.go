@@ -1,0 +1,275 @@
+package alert
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"github.com/shirou/gopsutil/v4/cpu"
+
+	"github.com/jiin/picky/internal/collector"
+	"github.com/jiin/picky/internal/config"
+)
+
+// movingAverage tracks recent values for duration-based thresholds.
+type movingAverage struct {
+	mu      sync.Mutex
+	samples []timedSample
+	window  time.Duration
+}
+
+type timedSample struct {
+	value float64
+	ts    time.Time
+}
+
+func newMovingAverage(window time.Duration) *movingAverage {
+	return &movingAverage{window: window}
+}
+
+func (ma *movingAverage) Add(value float64, ts time.Time) {
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+	ma.samples = append(ma.samples, timedSample{value: value, ts: ts})
+	ma.prune(ts)
+}
+
+// Average returns the mean of samples within the window, and how long the
+// window has been populated (i.e. time since the oldest sample).
+func (ma *movingAverage) Average(now time.Time) (avg float64, duration time.Duration) {
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+	ma.prune(now)
+	if len(ma.samples) == 0 {
+		return 0, 0
+	}
+	var sum float64
+	for _, s := range ma.samples {
+		sum += s.value
+	}
+	oldest := ma.samples[0].ts
+	return sum / float64(len(ma.samples)), now.Sub(oldest)
+}
+
+func (ma *movingAverage) prune(now time.Time) {
+	cutoff := now.Add(-ma.window)
+	i := 0
+	for i < len(ma.samples) && ma.samples[i].ts.Before(cutoff) {
+		i++
+	}
+	if i > 0 {
+		ma.samples = ma.samples[i:]
+	}
+}
+
+// Engine evaluates metrics against thresholds and triggers notifications.
+type Engine struct {
+	thresholds config.ThresholdsConfig
+	debouncer  *Debouncer
+	notifier   Notifier
+	cpuMA      *movingAverage
+	numCPU     int
+
+	// activeAlerts tracks metrics currently in alert state for RESOLVED detection.
+	mu           sync.Mutex
+	activeAlerts map[string]Severity
+}
+
+func NewEngine(thresholds config.ThresholdsConfig, alertsCfg config.AlertsConfig, n Notifier) *Engine {
+	numCPU := detectCPUCount()
+
+	// Moving average window covers the longer of the two durations.
+	maWindow := thresholds.CPU.WarningDuration
+	if thresholds.CPU.CriticalDuration > maWindow {
+		maWindow = thresholds.CPU.CriticalDuration
+	}
+
+	return &Engine{
+		thresholds: thresholds,
+		debouncer: NewDebouncer(
+			alertsCfg.Debounce.Warning,
+			alertsCfg.Debounce.Critical,
+			alertsCfg.Debounce.Security,
+			alertsCfg.MaxHistory,
+		),
+		notifier:     n,
+		cpuMA:        newMovingAverage(maWindow),
+		numCPU:       numCPU,
+		activeAlerts: make(map[string]Severity),
+	}
+}
+
+// detectCPUCount returns the number of logical CPUs visible to the host.
+// Uses gopsutil so that HOST_PROC is respected inside containers.
+func detectCPUCount() int {
+	count, err := cpu.CountsWithContext(context.Background(), true)
+	if err != nil || count == 0 {
+		return 1
+	}
+	return count
+}
+
+func (e *Engine) Evaluate(metrics []collector.Metric) {
+	for _, m := range metrics {
+		switch m.Name {
+		case "cpu_usage":
+			e.evaluateCPU(m)
+		case "memory_usage":
+			e.evaluateSimple(m, e.thresholds.Memory.Warning, e.thresholds.Memory.Critical)
+		case "disk_usage":
+			e.evaluateSimple(m, e.thresholds.Disk.Warning, e.thresholds.Disk.Critical)
+		case "inode_usage":
+			e.evaluateSimple(m, e.thresholds.Disk.Warning, e.thresholds.Disk.Critical)
+		case "swap_usage":
+			e.evaluateSimple(m, e.thresholds.Swap.Warning, e.thresholds.Swap.Critical)
+		case "cpu_temp":
+			e.evaluateSimple(m, e.thresholds.Temperature.Warning, e.thresholds.Temperature.Critical)
+		case "load_1m":
+			e.evaluateLoad(m)
+		}
+	}
+}
+
+func (e *Engine) evaluateCPU(m collector.Metric) {
+	e.cpuMA.Add(m.Value, m.Timestamp)
+	avg, dur := e.cpuMA.Average(m.Timestamp)
+
+	var sev Severity
+	var threshold float64
+
+	switch {
+	case avg >= e.thresholds.CPU.Critical && dur >= e.thresholds.CPU.CriticalDuration:
+		sev = CRITICAL
+		threshold = e.thresholds.CPU.Critical
+	case avg >= e.thresholds.CPU.Warning && dur >= e.thresholds.CPU.WarningDuration:
+		sev = WARNING
+		threshold = e.thresholds.CPU.Warning
+	default:
+		e.resolveIfActive(m.Name, m.Timestamp)
+		return
+	}
+
+	event := AlertEvent{
+		Metric:    m.Name,
+		Value:     avg,
+		Threshold: threshold,
+		Unit:      "%",
+		Severity:  sev,
+		Message:   fmt.Sprintf("CPU usage %.1f%% (avg over %s)", avg, dur.Round(time.Second)),
+		Timestamp: m.Timestamp,
+	}
+	e.fire(event)
+}
+
+func (e *Engine) evaluateSimple(m collector.Metric, warn, crit float64) {
+	var sev Severity
+	var threshold float64
+
+	switch {
+	case m.Value >= crit:
+		sev = CRITICAL
+		threshold = crit
+	case m.Value >= warn:
+		sev = WARNING
+		threshold = warn
+	default:
+		e.resolveIfActive(m.Name, m.Timestamp)
+		return
+	}
+
+	event := AlertEvent{
+		Metric:    m.Name,
+		Value:     m.Value,
+		Threshold: threshold,
+		Unit:      m.Unit,
+		Severity:  sev,
+		Message:   fmt.Sprintf("%s at %.1f%s (threshold: %.1f%s)", m.Name, m.Value, m.Unit, threshold, m.Unit),
+		Timestamp: m.Timestamp,
+	}
+	e.fire(event)
+}
+
+func (e *Engine) evaluateLoad(m collector.Metric) {
+	warnThreshold := float64(e.numCPU) * e.thresholds.Load.WarningRatio
+	critThreshold := float64(e.numCPU) * e.thresholds.Load.CriticalRatio
+
+	var sev Severity
+	var threshold float64
+
+	switch {
+	case m.Value >= critThreshold:
+		sev = CRITICAL
+		threshold = critThreshold
+	case m.Value >= warnThreshold:
+		sev = WARNING
+		threshold = warnThreshold
+	default:
+		e.resolveIfActive(m.Name, m.Timestamp)
+		return
+	}
+
+	event := AlertEvent{
+		Metric:    m.Name,
+		Value:     m.Value,
+		Threshold: threshold,
+		Unit:      "",
+		Severity:  sev,
+		Message:   fmt.Sprintf("Load average %.2f (threshold: %.2f, cores: %d)", m.Value, threshold, e.numCPU),
+		Timestamp: m.Timestamp,
+	}
+	e.fire(event)
+}
+
+func (e *Engine) fire(event AlertEvent) {
+	e.mu.Lock()
+	e.activeAlerts[event.Metric] = event.Severity
+	e.mu.Unlock()
+
+	if !e.debouncer.ShouldSend(event) {
+		return
+	}
+
+	log.Warn().
+		Str("severity", event.Severity.String()).
+		Str("metric", event.Metric).
+		Float64("value", event.Value).
+		Msg(event.Message)
+
+	if e.notifier != nil {
+		if err := e.notifier.Send(event); err != nil {
+			log.Error().Err(err).Str("metric", event.Metric).Msg("failed to send alert")
+		}
+	}
+}
+
+func (e *Engine) resolveIfActive(metric string, ts time.Time) {
+	e.mu.Lock()
+	_, active := e.activeAlerts[metric]
+	if active {
+		delete(e.activeAlerts, metric)
+	}
+	e.mu.Unlock()
+
+	if !active {
+		return
+	}
+
+	event := AlertEvent{
+		Metric:    metric,
+		Severity:  INFO,
+		Message:   fmt.Sprintf("%s returned to normal", metric),
+		Timestamp: ts,
+		Resolved:  true,
+	}
+
+	if e.debouncer.ShouldSend(event) {
+		log.Info().Str("metric", metric).Msg("alert resolved")
+		if e.notifier != nil {
+			if err := e.notifier.Send(event); err != nil {
+				log.Error().Err(err).Str("metric", metric).Msg("failed to send resolved alert")
+			}
+		}
+	}
+}

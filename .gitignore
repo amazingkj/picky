@@ -1,0 +1,5 @@
+config.yaml
+picky
+*.exe
+.idea/
+firebase-debug.log

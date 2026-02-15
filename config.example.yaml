@@ -1,0 +1,67 @@
+server:
+  hostname: "festivallife"
+  check_interval: 10s
+
+thresholds:
+  cpu:
+    warning: 70
+    critical: 90
+    warning_duration: 5m
+    critical_duration: 3m
+  memory:
+    warning: 80
+    critical: 90
+  disk:
+    warning: 80
+    critical: 90
+    path: "/"
+  temperature:
+    warning: 65
+    critical: 80
+  load:
+    warning_ratio: 0.7
+    critical_ratio: 1.0
+  swap:
+    warning: 30
+    critical: 50
+
+security:
+  watch_files:
+    - /host/etc/passwd
+    - /host/etc/shadow
+    - /host/etc/crontab
+  watch_user_files:
+    - authorized_keys
+    - .bashrc
+    - .bash_profile
+  ssh_fail_threshold: 10
+  ssh_fail_window: 5m
+  scan_paths:
+    - /tmp
+    - /dev/shm
+    - /var/tmp
+
+email:
+  smtp_host: "smtp.gmail.com"
+  smtp_port: 587
+  username: ""    # or set SMTP_USER env var
+  password: ""    # or set SMTP_PASS env var
+  from: "picky@festivallife.com"
+  to:
+    - "admin@example.com"
+
+alerts:
+  debounce:
+    warning: 30m
+    critical: 10m
+    security: 5m
+  max_history: 100
+
+report:
+  daily_schedule: "0 9 * * *"
+  include_sections:
+    - system_overview
+    - top_processes
+    - security_summary
+    - disk_usage
+    - container_status
