@@ -1,6 +1,7 @@
 server:
   hostname: "festivallife"
   check_interval: 10s
+  dashboard_addr: ":9090"
 
 thresholds:
   cpu:

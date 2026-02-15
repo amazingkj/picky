@@ -20,6 +20,7 @@ type Config struct {
 type ServerConfig struct {
 	Hostname      string        `yaml:"hostname"`
 	CheckInterval time.Duration `yaml:"check_interval"`
+	DashboardAddr string        `yaml:"dashboard_addr"`
 }
 
 type ThresholdsConfig struct {
@@ -145,5 +146,8 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Email.SMTPPort == 0 {
 		cfg.Email.SMTPPort = 587
+	}
+	if cfg.Server.DashboardAddr == "" {
+		cfg.Server.DashboardAddr = ":9090"
 	}
 }

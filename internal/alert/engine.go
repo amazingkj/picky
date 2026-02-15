@@ -75,6 +75,10 @@ type Engine struct {
 	// activeAlerts tracks metrics currently in alert state for RESOLVED detection.
 	mu           sync.Mutex
 	activeAlerts map[string]Severity
+
+	// latestMetrics stores the most recent snapshot for dashboard/report.
+	metricsMu     sync.RWMutex
+	latestMetrics map[string]collector.Metric
 }
 
 func NewEngine(thresholds config.ThresholdsConfig, alertsCfg config.AlertsConfig, n Notifier) *Engine {
@@ -94,10 +98,11 @@ func NewEngine(thresholds config.ThresholdsConfig, alertsCfg config.AlertsConfig
 			alertsCfg.Debounce.Security,
 			alertsCfg.MaxHistory,
 		),
-		notifier:     n,
-		cpuMA:        newMovingAverage(maWindow),
-		numCPU:       numCPU,
-		activeAlerts: make(map[string]Severity),
+		notifier:      n,
+		cpuMA:         newMovingAverage(maWindow),
+		numCPU:        numCPU,
+		activeAlerts:  make(map[string]Severity),
+		latestMetrics: make(map[string]collector.Metric),
 	}
 }
 
@@ -111,7 +116,29 @@ func detectCPUCount() int {
 	return count
 }
 
+// LatestMetrics returns a snapshot of the most recently collected metrics.
+func (e *Engine) LatestMetrics() map[string]collector.Metric {
+	e.metricsMu.RLock()
+	defer e.metricsMu.RUnlock()
+	out := make(map[string]collector.Metric, len(e.latestMetrics))
+	for k, v := range e.latestMetrics {
+		out[k] = v
+	}
+	return out
+}
+
+// AlertHistory returns the recent alert history from the debouncer.
+func (e *Engine) AlertHistory() []AlertEvent {
+	return e.debouncer.History()
+}
+
 func (e *Engine) Evaluate(metrics []collector.Metric) {
+	e.metricsMu.Lock()
+	for _, m := range metrics {
+		e.latestMetrics[m.Name] = m
+	}
+	e.metricsMu.Unlock()
+
 	for _, m := range metrics {
 		switch m.Name {
 		case "cpu_usage":
@@ -235,6 +262,25 @@ func (e *Engine) fire(event AlertEvent) {
 		Str("severity", event.Severity.String()).
 		Str("metric", event.Metric).
 		Float64("value", event.Value).
+		Msg(event.Message)
+
+	if e.notifier != nil {
+		if err := e.notifier.Send(event); err != nil {
+			log.Error().Err(err).Str("metric", event.Metric).Msg("failed to send alert")
+		}
+	}
+}
+
+// HandleSecurityEvent processes a pre-built alert event from security scanners.
+// Unlike metric alerts, security events are stateless and don't track active/resolved state.
+func (e *Engine) HandleSecurityEvent(event AlertEvent) {
+	if !e.debouncer.ShouldSend(event) {
+		return
+	}
+
+	log.Warn().
+		Str("severity", event.Severity.String()).
+		Str("metric", event.Metric).
 		Msg(event.Message)
 
 	if e.notifier != nil {

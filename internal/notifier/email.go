@@ -55,6 +55,19 @@ func (e *EmailNotifier) Send(event alert.AlertEvent) error {
 	return sendMail(e.cfg, msg)
 }
 
+// SendReport sends a custom HTML report email (implements scheduler.ReportSender).
+func (e *EmailNotifier) SendReport(subject, htmlBody string) error {
+	if e.cfg.Username == "" || e.cfg.Password == "" {
+		return nil
+	}
+	if len(e.cfg.To) == 0 {
+		return nil
+	}
+
+	msg := buildMessage(e.cfg.From, e.cfg.To, subject, htmlBody)
+	return sendMail(e.cfg, msg)
+}
+
 func buildMessage(from string, to []string, subject, htmlBody string) string {
 	var sb strings.Builder
 	sb.WriteString("From: " + from + "\r\n")

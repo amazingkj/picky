@@ -80,7 +80,8 @@ func (d *Debouncer) ShouldSend(event AlertEvent) bool {
 func (d *Debouncer) addHistory(event AlertEvent) {
 	d.history = append(d.history, event)
 	if len(d.history) > d.maxHist {
-		d.history = d.history[len(d.history)-d.maxHist:]
+		n := copy(d.history, d.history[len(d.history)-d.maxHist:])
+		d.history = d.history[:n]
 	}
 }
 
