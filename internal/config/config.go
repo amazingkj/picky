@@ -70,6 +70,8 @@ type SecurityConfig struct {
 	ScanPaths         []string      `yaml:"scan_paths"`
 	UFWBlockThreshold int           `yaml:"ufw_block_threshold"`
 	UFWBlockWindow    time.Duration `yaml:"ufw_block_window"`
+	WatchServices     []string      `yaml:"watch_services"`
+	AllowedCountries  []string      `yaml:"allowed_countries"`
 }
 
 type EmailConfig struct {

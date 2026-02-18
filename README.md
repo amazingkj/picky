@@ -20,17 +20,26 @@ Go 기반 경량 서버 모니터링 & 보안 감시 에이전트.
 ### 보안 감시
 - SSH `authorized_keys` 변조 감지 (SHA256 해시 비교)
 - SSH 로그인 실패 모니터링 (auth.log 파싱)
+- SSH 로그인 IP 지오로케이션 (국가/도시/ISP 표시, 허용 국가 제한)
 - crontab 변경/삭제 감지
 - `/tmp`, `/dev/shm` 실행파일 탐지
 - 은닉 프로세스 탐지 (`/proc` vs `ps` 비교)
 - Docker 컨테이너 상태 감시 (exited/unhealthy)
+- 서비스 프로세스 모니터링 (nginx, redis 등 중단 시 알림)
+- 네트워크 대역폭 모니터링 (100MB/s 초과 시 경고)
+- 마이닝 풀 아웃바운드 연결 탐지
 
 ### 알림 & 리포트
 - SMTP 이메일 즉시 알림 (HTML 템플릿)
+- Webhook 알림 (Slack, Discord, Telegram)
 - 등급별 debounce (WARNING 30분, CRITICAL 10분, SECURITY 5분)
 - 등급 상승 시 즉시 재알림, 정상 복구 시 RESOLVED 알림
 - 매일 일일 리포트 이메일 (시스템 현황 + top 프로세스 + 알림 요약)
-- 웹 대시보드 (`:9090`)
+- 웹 대시보드 (`:9090`) — AJAX 실시간 갱신, 스파크라인 차트
+
+### 운영
+- Config 핫 리로드 (fsnotify) — 설정 변경 시 재시작 없이 반영
+- 메트릭 히스토리 (24시간 링 버퍼) + 스파크라인 시각화
 
 ## 빠른 시작
 
@@ -131,6 +140,12 @@ security:
     - /tmp
     - /dev/shm
     - /var/tmp
+  watch_services:              # 프로세스 실행 감시
+    - nginx
+    - redis
+    - mariadb
+  allowed_countries:           # SSH 허용 국가 (비워두면 제한 없음)
+    - KR
 
 email:
   smtp_host: "smtp.gmail.com"
@@ -168,6 +183,7 @@ export SMTP_PASS=your-app-password
 | `GET /` | HTML 대시보드 |
 | `GET /api/metrics` | 최신 메트릭 (JSON) |
 | `GET /api/alerts` | 알림 히스토리 (JSON) |
+| `GET /api/metrics/history` | 메트릭 히스토리 (JSON, 스파크라인용) |
 | `GET /health` | 헬스체크 |
 
 ## 알림 등급
@@ -186,12 +202,12 @@ picky/
 ├── cmd/picky/main.go           # 엔트리포인트
 ├── internal/
 │   ├── collector/              # 시스템 메트릭 수집 (CPU, 메모리, 디스크, 온도)
-│   ├── security/               # 보안 스캐너 (SSH, crontab, 프로세스, 파일, Docker)
+│   ├── security/               # 보안 스캐너 (SSH, crontab, 프로세스, 파일, Docker, 네트워크, 지오로케이션)
 │   ├── alert/                  # 알림 엔진 (임계값 판단, debounce)
 │   ├── notifier/               # 이메일 발송 (SMTP, HTML 템플릿)
 │   ├── scheduler/              # 일일 리포트 스케줄러
 │   ├── dashboard/              # 웹 대시보드
-│   └── config/                 # YAML 설정 파서
+│   └── config/                 # YAML 설정 파서 + 핫 리로드 (fsnotify)
 ├── config.example.yaml
 ├── Dockerfile
 ├── docker-compose.yml

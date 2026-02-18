@@ -42,7 +42,7 @@ func testThresholds() config.ThresholdsConfig {
 
 func TestHealthEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds())
+	dash := New("testhost", engine, testThresholds(), nil)
 
 	req := httptest.NewRequest("GET", "/health", nil)
 	w := httptest.NewRecorder()
@@ -71,7 +71,7 @@ func TestHealthEndpoint(t *testing.T) {
 
 func TestAPIMetricsEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds())
+	dash := New("testhost", engine, testThresholds(), nil)
 
 	req := httptest.NewRequest("GET", "/api/metrics", nil)
 	w := httptest.NewRecorder()
@@ -95,7 +95,7 @@ func TestAPIMetricsEndpoint(t *testing.T) {
 
 func TestAPIAlertsEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds())
+	dash := New("testhost", engine, testThresholds(), nil)
 
 	req := httptest.NewRequest("GET", "/api/alerts", nil)
 	w := httptest.NewRecorder()
@@ -114,7 +114,7 @@ func TestAPIAlertsEndpoint(t *testing.T) {
 
 func TestIndexPage(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds())
+	dash := New("testhost", engine, testThresholds(), nil)
 
 	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
@@ -141,7 +141,7 @@ func TestIndexPage(t *testing.T) {
 
 func TestIndexPage_NotFound(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds())
+	dash := New("testhost", engine, testThresholds(), nil)
 
 	req := httptest.NewRequest("GET", "/nonexistent", nil)
 	w := httptest.NewRecorder()
@@ -155,7 +155,7 @@ func TestIndexPage_NotFound(t *testing.T) {
 
 func TestMetricClass(t *testing.T) {
 	engine := newTestEngine()
-	d := New("testhost", engine, testThresholds())
+	d := New("testhost", engine, testThresholds(), nil)
 
 	tests := []struct {
 		name  string

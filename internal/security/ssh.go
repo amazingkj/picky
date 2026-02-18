@@ -25,6 +25,8 @@ type SSHScanner struct {
 	systemWatchFiles []string // e.g. ["/host/etc/passwd", "/host/etc/shadow"]
 	failThreshold    int
 	failWindow       time.Duration
+	allowedCountries []string // country codes allowed for SSH login (empty = no restriction)
+	geoCache         *GeoCache
 
 	mu         sync.Mutex
 	knownFiles map[string]fileState // file path -> state
@@ -35,7 +37,7 @@ type SSHScanner struct {
 	knownIPs   map[string]bool // IPs seen in successful SSH logins
 }
 
-func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles []string, failThreshold int, failWindow time.Duration) *SSHScanner {
+func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles []string, failThreshold int, failWindow time.Duration, allowedCountries []string, geoCache *GeoCache) *SSHScanner {
 	return &SSHScanner{
 		authLogPath:      authLogPath,
 		homeDirs:         []string{"/host/home", "/host/root"},
@@ -43,6 +45,8 @@ func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles
 		systemWatchFiles: systemWatchFiles,
 		failThreshold:    failThreshold,
 		failWindow:       failWindow,
+		allowedCountries: allowedCountries,
+		geoCache:         geoCache,
 		knownFiles:       make(map[string]fileState),
 		knownIPs:         make(map[string]bool),
 	}
@@ -184,6 +188,17 @@ func (s *SSHScanner) checkAuthorizedKeys() ([]Finding, error) {
 	return findings, nil
 }
 
+// isAllowedCountry checks if a country code is in the allowed list.
+func (s *SSHScanner) isAllowedCountry(code string) bool {
+	code = strings.ToUpper(code)
+	for _, c := range s.allowedCountries {
+		if strings.ToUpper(c) == code {
+			return true
+		}
+	}
+	return false
+}
+
 // logEntry represents a parsed auth.log line.
 type logEntry struct {
 	ts       time.Time
@@ -244,10 +259,28 @@ func (s *SSHScanner) checkLogins() ([]Finding, error) {
 		}
 		s.logMu.Unlock()
 
+		// Geo lookup for all successful logins (checks allowed countries).
+		var geoInfo string
+		if s.geoCache != nil {
+			if geo, err := s.geoCache.Lookup(e.ip); err == nil {
+				geoInfo = fmt.Sprintf(" [%s, %s, %s]", geo.Country, geo.City, geo.ISP)
+
+				// Alert if country not in allowed list.
+				if len(s.allowedCountries) > 0 && !s.isAllowedCountry(geo.Code) {
+					findings = append(findings, Finding{
+						Scanner:   "ssh_geo_violation",
+						Severity:  alert.SECURITY,
+						Message:   fmt.Sprintf("SSH login from disallowed country: %s (%s) IP: %s (user: %s)", geo.Country, geo.Code, e.ip, e.user),
+						Timestamp: e.ts,
+					})
+				}
+			}
+		}
+
 		if !known {
-			msg := fmt.Sprintf("SSH login from new IP: %s", e.ip)
+			msg := fmt.Sprintf("SSH login from new IP: %s%s", e.ip, geoInfo)
 			if e.user != "" {
-				msg = fmt.Sprintf("SSH login from new IP: %s (user: %s)", e.ip, e.user)
+				msg = fmt.Sprintf("SSH login from new IP: %s (user: %s)%s", e.ip, e.user, geoInfo)
 			}
 			findings = append(findings, Finding{
 				Scanner:   "ssh_login_success",

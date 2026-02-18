@@ -180,6 +180,13 @@ func NewEngine(thresholds config.ThresholdsConfig, alertsCfg config.AlertsConfig
 	}
 }
 
+// UpdateThresholds safely replaces the threshold config at runtime.
+func (e *Engine) UpdateThresholds(t config.ThresholdsConfig) {
+	e.mu.Lock()
+	e.thresholds = t
+	e.mu.Unlock()
+}
+
 // detectCPUCount returns the number of logical CPUs visible to the host.
 // Uses gopsutil so that HOST_PROC is respected inside containers.
 func detectCPUCount() int {
@@ -296,13 +303,23 @@ func (e *Engine) evaluateSimple(m collector.Metric, warn, crit float64) {
 		return
 	}
 
+	msg := fmt.Sprintf("%s at %.1f%s (threshold: %.1f%s)", m.Name, m.Value, m.Unit, threshold, m.Unit)
+
+	// CPU 관련 알림(온도, 사용률 등)에 top process 정보 포함.
+	if (m.Name == "cpu_temp" || m.Name == "cpu_usage") && sev >= WARNING {
+		procs := collector.GetTopProcesses(context.Background(), 5)
+		if topInfo := collector.FormatTopProcesses(procs); topInfo != "" {
+			msg += "\nTop processes: " + topInfo
+		}
+	}
+
 	event := AlertEvent{
 		Metric:    m.Name,
 		Value:     m.Value,
 		Threshold: threshold,
 		Unit:      m.Unit,
 		Severity:  sev,
-		Message:   fmt.Sprintf("%s at %.1f%s (threshold: %.1f%s)", m.Name, m.Value, m.Unit, threshold, m.Unit),
+		Message:   msg,
 		Timestamp: m.Timestamp,
 	}
 	e.fire(event)
