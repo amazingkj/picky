@@ -16,19 +16,26 @@ import (
 
 // Dashboard serves a lightweight web status page.
 type Dashboard struct {
-	hostname   string
-	engine     *alert.Engine
-	thresholds config.ThresholdsConfig
-	startedAt  time.Time
+	hostname    string
+	engine      *alert.Engine
+	thresholds  config.ThresholdsConfig
+	metricStore *collector.MetricStore
+	startedAt   time.Time
 }
 
-func New(hostname string, engine *alert.Engine, thresholds config.ThresholdsConfig) *Dashboard {
+func New(hostname string, engine *alert.Engine, thresholds config.ThresholdsConfig, store *collector.MetricStore) *Dashboard {
 	return &Dashboard{
-		hostname:   hostname,
-		engine:     engine,
-		thresholds: thresholds,
-		startedAt:  time.Now(),
+		hostname:    hostname,
+		engine:      engine,
+		thresholds:  thresholds,
+		metricStore: store,
+		startedAt:   time.Now(),
 	}
+}
+
+// UpdateThresholds safely replaces thresholds at runtime.
+func (d *Dashboard) UpdateThresholds(t config.ThresholdsConfig) {
+	d.thresholds = t
 }
 
 // Handler returns an http.Handler with all dashboard routes.
@@ -36,6 +43,7 @@ func (d *Dashboard) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", d.handleIndex)
 	mux.HandleFunc("/api/metrics", d.handleAPIMetrics)
+	mux.HandleFunc("/api/metrics/history", d.handleAPIMetricsHistory)
 	mux.HandleFunc("/api/alerts", d.handleAPIAlerts)
 	mux.HandleFunc("/health", d.handleHealth)
 	mux.HandleFunc("/healthz", d.handleHealthz)
@@ -92,6 +100,15 @@ func (d *Dashboard) handleAPIMetrics(w http.ResponseWriter, r *http.Request) {
 	metrics := d.engine.LatestMetrics()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(metrics)
+}
+
+func (d *Dashboard) handleAPIMetricsHistory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if d.metricStore != nil {
+		json.NewEncoder(w).Encode(d.metricStore.AllHistory())
+	} else {
+		w.Write([]byte("{}"))
+	}
 }
 
 func (d *Dashboard) handleAPIAlerts(w http.ResponseWriter, r *http.Request) {
@@ -296,6 +313,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .bar.ok{background:#4ade8033}
 .bar.warning{background:#fbbf2444}
 .bar.critical{background:#f8717144}
+.spark{margin-top:8px;height:32px;width:100%}
+.spark svg{width:100%;height:100%}
+.spark path{fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.card.ok .spark path{stroke:#4ade8066}
+.card.warning .spark path{stroke:#fbbf2466}
+.card.critical .spark path{stroke:#f8717166}
 
 /* Sections */
 .sections{display:grid;grid-template-columns:1fr;gap:16px}
@@ -349,9 +372,10 @@ tr:hover td{background:#ffffff06}
 
 <div class="grid" id="metrics-grid">
   {{range .Metrics}}
-  <div class="card {{.Class}}">
+  <div class="card {{.Class}}" data-metric="{{.Name}}">
     <div class="label">{{.Name}}</div>
     <div class="value">{{.Value}}<span class="unit">{{.Unit}}</span></div>
+    <div class="spark"></div>
     {{if .Percent}}<div class="bar {{.Class}}" style="width:{{printf "%.0f" .Percent}}%"></div>{{end}}
   </div>
   {{end}}
@@ -417,6 +441,9 @@ tr:hover td{background:#ffffff06}
     fetch('/api/alerts').then(function(r){return r.json()}).then(function(alerts){
       updateAlerts(alerts);
     }).catch(function(){});
+    fetch('/api/metrics/history').then(function(r){return r.json()}).then(function(hist){
+      renderSparklines(hist);
+    }).catch(function(){});
   }, 10000);
 
   var metricOrder = ['cpu_usage','memory_usage','disk_usage','swap_usage','cpu_temp','load_1m','inode_usage'];
@@ -463,7 +490,7 @@ tr:hover td{background:#ffffff06}
       var v = fmt(key, m);
       if(c==='critical') worst='critical';
       else if(c==='warning'&&worst==='ok') worst='warning';
-      html += '<div class="card '+c+'"><div class="label">'+(metricNames[key]||key)+'</div><div class="value">'+v+'<span class="unit">'+(m.unit||'')+'</span></div>';
+      html += '<div class="card '+c+'" data-metric="'+key+'"><div class="label">'+(metricNames[key]||key)+'</div><div class="value">'+v+'<span class="unit">'+(m.unit||'')+'</span></div><div class="spark"></div>';
       if(p>0) html += '<div class="bar '+c+'" style="width:'+Math.round(p)+'%"></div>';
       html += '</div>';
     }
@@ -512,6 +539,37 @@ tr:hover td{background:#ffffff06}
       }
     }
   }
+
+  function renderSparklines(hist){
+    var cards=document.querySelectorAll('.card[data-metric]');
+    for(var i=0;i<cards.length;i++){
+      var key=cards[i].getAttribute('data-metric');
+      var samples=hist[key];
+      if(!samples||samples.length<2) continue;
+      var sparkEl=cards[i].querySelector('.spark');
+      if(!sparkEl) continue;
+      // Take last 60 samples (10 minutes at 10s interval).
+      var pts=samples.slice(-60);
+      var vals=pts.map(function(s){return s.v});
+      var mn=Math.min.apply(null,vals);
+      var mx=Math.max.apply(null,vals);
+      if(mx===mn){mx=mn+1}
+      var w=100,h=32;
+      var step=w/(vals.length-1);
+      var d='M';
+      for(var j=0;j<vals.length;j++){
+        var x=(j*step).toFixed(1);
+        var y=(h-((vals[j]-mn)/(mx-mn))*h).toFixed(1);
+        d+=x+','+y+(j<vals.length-1?' L':'');
+      }
+      sparkEl.innerHTML='<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none"><path d="'+d+'"/></svg>';
+    }
+  }
+
+  // Initial sparkline load.
+  fetch('/api/metrics/history').then(function(r){return r.json()}).then(function(hist){
+    renderSparklines(hist);
+  }).catch(function(){});
 })();
 </script>
 </body>

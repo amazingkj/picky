@@ -16,6 +16,9 @@ thresholds:
     warning: 80
     critical: 90
     path: "/"
+  inode:
+    warning: 80
+    critical: 90
   temperature:
     warning: 65
     critical: 80
@@ -43,6 +46,13 @@ security:
     - /host/var/tmp
   ufw_block_threshold: 100
   ufw_block_window: 5m
+  watch_services:             # alert if these processes disappear
+    - nginx
+    - redis
+    - mariadb
+    - jenkins
+  allowed_countries:           # SSH login geo restriction (empty = allow all)
+    - KR
 
 email:
   smtp_host: "smtp.gmail.com"
