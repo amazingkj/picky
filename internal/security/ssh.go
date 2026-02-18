@@ -17,30 +17,32 @@ import (
 	"github.com/jiin/picky/internal/alert"
 )
 
-// SSHScanner monitors authorized_keys integrity and SSH login failures.
+// SSHScanner monitors authorized_keys integrity, system file integrity, and SSH login failures.
 type SSHScanner struct {
-	authLogPath    string
-	homeDirs       []string // e.g. ["/host/home", "/host/root"]
-	watchUserFiles []string
-	failThreshold  int
-	failWindow     time.Duration
+	authLogPath      string
+	homeDirs         []string // e.g. ["/host/home", "/host/root"]
+	watchUserFiles   []string
+	systemWatchFiles []string // e.g. ["/host/etc/passwd", "/host/etc/shadow"]
+	failThreshold    int
+	failWindow       time.Duration
 
-	mu        sync.Mutex
-	knownHash map[string]string // file path -> SHA256 hex
+	mu         sync.Mutex
+	knownFiles map[string]fileState // file path -> state
 
 	logMu      sync.Mutex
 	lastOffset int64 // track auth.log read position
 	failBuffer []time.Time
 }
 
-func NewSSHScanner(authLogPath string, watchUserFiles []string, failThreshold int, failWindow time.Duration) *SSHScanner {
+func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles []string, failThreshold int, failWindow time.Duration) *SSHScanner {
 	return &SSHScanner{
-		authLogPath:    authLogPath,
-		homeDirs:       []string{"/host/home", "/host/root"},
-		watchUserFiles: watchUserFiles,
-		failThreshold:  failThreshold,
-		failWindow:     failWindow,
-		knownHash:      make(map[string]string),
+		authLogPath:      authLogPath,
+		homeDirs:         []string{"/host/home", "/host/root"},
+		watchUserFiles:   watchUserFiles,
+		systemWatchFiles: systemWatchFiles,
+		failThreshold:    failThreshold,
+		failWindow:       failWindow,
+		knownFiles:       make(map[string]fileState),
 	}
 }
 
@@ -67,6 +69,9 @@ func (s *SSHScanner) Scan(ctx context.Context) ([]Finding, error) {
 		findings = append(findings, keyFindings...)
 	}
 
+	sysFindings := s.checkSystemFiles()
+	findings = append(findings, sysFindings...)
+
 	failFindings, err := s.checkLoginFailures()
 	if err != nil {
 		log.Debug().Err(err).Msg("ssh: login failure check failed")
@@ -75,6 +80,43 @@ func (s *SSHScanner) Scan(ctx context.Context) ([]Finding, error) {
 	}
 
 	return findings, nil
+}
+
+// checkSystemFiles monitors system files like /etc/passwd and /etc/shadow for changes.
+func (s *SSHScanner) checkSystemFiles() []Finding {
+	var findings []Finding
+	now := time.Now()
+
+	for _, path := range s.systemWatchFiles {
+		s.mu.Lock()
+		known, exists := s.knownFiles[path]
+		s.mu.Unlock()
+
+		var knownPtr *fileState
+		if exists {
+			knownPtr = &known
+		}
+
+		newState, changed, err := checkFileChanged(path, knownPtr)
+		if err != nil {
+			continue
+		}
+
+		s.mu.Lock()
+		s.knownFiles[path] = newState
+		s.mu.Unlock()
+
+		if changed {
+			findings = append(findings, Finding{
+				Scanner:   "system_file_tamper",
+				Message:   fmt.Sprintf("system file modified: %s (hash changed)", path),
+				Severity:  alert.SECURITY,
+				Timestamp: now,
+			})
+		}
+	}
+
+	return findings
 }
 
 func (s *SSHScanner) checkAuthorizedKeys() ([]Finding, error) {
@@ -108,31 +150,32 @@ func (s *SSHScanner) checkAuthorizedKeys() ([]Finding, error) {
 				path = filepath.Join(home, filename)
 			}
 
-			hash, err := fileHash(path)
+			s.mu.Lock()
+			known, exists := s.knownFiles[path]
+			s.mu.Unlock()
+
+			var knownPtr *fileState
+			if exists {
+				knownPtr = &known
+			}
+
+			newState, changed, err := checkFileChanged(path, knownPtr)
 			if err != nil {
 				continue
 			}
 
 			s.mu.Lock()
-			prev, known := s.knownHash[path]
-			if !known {
-				s.knownHash[path] = hash
-				s.mu.Unlock()
-				continue
-			}
+			s.knownFiles[path] = newState
+			s.mu.Unlock()
 
-			if hash != prev {
-				s.knownHash[path] = hash
-				s.mu.Unlock()
+			if changed {
 				findings = append(findings, Finding{
 					Scanner:   "ssh_key_tamper",
 					Message:   fmt.Sprintf("file modified: %s (hash changed)", path),
 					Severity:  alert.SECURITY,
 					Timestamp: now,
 				})
-				continue
 			}
-			s.mu.Unlock()
 		}
 	}
 
@@ -220,7 +263,8 @@ func (s *SSHScanner) readNewLogEntries(ref time.Time) ([]time.Time, error) {
 }
 
 // parseAuthLogTimestamp parses syslog timestamps like "Feb 15 10:30:45" or "Feb  5 09:00:01".
-// Uses the reference time's year since syslog doesn't include year.
+// Uses the reference time's year and location since syslog doesn't include year or timezone.
+// Handles year-wrap: if the parsed timestamp is more than 24 hours ahead of ref, it's from the previous year.
 func parseAuthLogTimestamp(line string, ref time.Time) time.Time {
 	// Syslog timestamp is the first 3 space-separated fields: "Mon", "DD", "HH:MM:SS".
 	fields := strings.SplitN(line, " ", 5)
@@ -236,18 +280,71 @@ func parseAuthLogTimestamp(line string, ref time.Time) time.Time {
 	}
 
 	tsStr := parts[0] + " " + parts[1] + " " + parts[2]
-	ts, err := time.Parse("Jan 2 15:04:05", tsStr)
+	ts, err := time.ParseInLocation("Jan 2 15:04:05", tsStr, ref.Location())
 	if err != nil {
 		return time.Time{}
 	}
-	return ts.AddDate(ref.Year(), 0, 0)
+
+	// Construct full timestamp with ref's year.
+	result := time.Date(ref.Year(), ts.Month(), ts.Day(), ts.Hour(), ts.Minute(), ts.Second(), 0, ref.Location())
+
+	// Year-wrap detection: if log entry appears to be in the future (e.g. Dec log read in Jan),
+	// it's from the previous year.
+	if result.After(ref.Add(24 * time.Hour)) {
+		result = result.AddDate(-1, 0, 0)
+	}
+
+	return result
+}
+
+// fileState holds a file's mtime and hash for change detection.
+type fileState struct {
+	mtime time.Time
+	hash  string
+}
+
+// checkFileChanged checks if a file has changed compared to its known state.
+// Uses mtime as a fast-path: only computes SHA256 when mtime differs.
+// Returns the new state, whether the file changed, and any error.
+func checkFileChanged(path string, known *fileState) (fileState, bool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileState{}, false, err
+	}
+
+	mtime := info.ModTime()
+
+	// Fast-path: if mtime hasn't changed, skip hash computation.
+	if known != nil && mtime.Equal(known.mtime) {
+		return *known, false, nil
+	}
+
+	// Mtime changed (or first check) — compute hash.
+	hash, err := fileHash(path)
+	if err != nil {
+		return fileState{}, false, err
+	}
+
+	newState := fileState{mtime: mtime, hash: hash}
+
+	// First time seeing this file — not a "change".
+	if known == nil {
+		return newState, false, nil
+	}
+
+	return newState, hash != known.hash, nil
 }
 
 func fileHash(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	h := sha256.Sum256(data)
-	return fmt.Sprintf("%x", h), nil
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }

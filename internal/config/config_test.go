@@ -108,15 +108,84 @@ server:
 		t.Fatal(err)
 	}
 
+	// Server defaults.
 	if cfg.Server.CheckInterval != 10*time.Second {
 		t.Errorf("default check_interval = %v, want 10s", cfg.Server.CheckInterval)
 	}
-	if cfg.Thresholds.Disk.Path != "/" {
-		t.Errorf("default disk path = %q, want /", cfg.Thresholds.Disk.Path)
+	if cfg.Server.DashboardAddr != ":9090" {
+		t.Errorf("default dashboard_addr = %q, want :9090", cfg.Server.DashboardAddr)
 	}
+
+	// Threshold defaults.
+	if cfg.Thresholds.CPU.Warning != 70 {
+		t.Errorf("default cpu.warning = %v, want 70", cfg.Thresholds.CPU.Warning)
+	}
+	if cfg.Thresholds.CPU.Critical != 90 {
+		t.Errorf("default cpu.critical = %v, want 90", cfg.Thresholds.CPU.Critical)
+	}
+	if cfg.Thresholds.CPU.WarningDuration != 5*time.Minute {
+		t.Errorf("default cpu.warning_duration = %v, want 5m", cfg.Thresholds.CPU.WarningDuration)
+	}
+	if cfg.Thresholds.CPU.CriticalDuration != 3*time.Minute {
+		t.Errorf("default cpu.critical_duration = %v, want 3m", cfg.Thresholds.CPU.CriticalDuration)
+	}
+	if cfg.Thresholds.Memory.Warning != 80 {
+		t.Errorf("default memory.warning = %v, want 80", cfg.Thresholds.Memory.Warning)
+	}
+	if cfg.Thresholds.Memory.Critical != 90 {
+		t.Errorf("default memory.critical = %v, want 90", cfg.Thresholds.Memory.Critical)
+	}
+	if cfg.Thresholds.Disk.Warning != 80 {
+		t.Errorf("default disk.warning = %v, want 80", cfg.Thresholds.Disk.Warning)
+	}
+	if cfg.Thresholds.Disk.Critical != 90 {
+		t.Errorf("default disk.critical = %v, want 90", cfg.Thresholds.Disk.Critical)
+	}
+	if cfg.Thresholds.Disk.Path != "/" {
+		t.Errorf("default disk.path = %q, want /", cfg.Thresholds.Disk.Path)
+	}
+	if cfg.Thresholds.Temperature.Warning != 65 {
+		t.Errorf("default temperature.warning = %v, want 65", cfg.Thresholds.Temperature.Warning)
+	}
+	if cfg.Thresholds.Temperature.Critical != 80 {
+		t.Errorf("default temperature.critical = %v, want 80", cfg.Thresholds.Temperature.Critical)
+	}
+	if cfg.Thresholds.Load.WarningRatio != 0.7 {
+		t.Errorf("default load.warning_ratio = %v, want 0.7", cfg.Thresholds.Load.WarningRatio)
+	}
+	if cfg.Thresholds.Load.CriticalRatio != 1.0 {
+		t.Errorf("default load.critical_ratio = %v, want 1.0", cfg.Thresholds.Load.CriticalRatio)
+	}
+	if cfg.Thresholds.Swap.Warning != 30 {
+		t.Errorf("default swap.warning = %v, want 30", cfg.Thresholds.Swap.Warning)
+	}
+	if cfg.Thresholds.Swap.Critical != 50 {
+		t.Errorf("default swap.critical = %v, want 50", cfg.Thresholds.Swap.Critical)
+	}
+
+	// Security defaults.
+	if cfg.Security.SSHFailThreshold != 10 {
+		t.Errorf("default ssh_fail_threshold = %d, want 10", cfg.Security.SSHFailThreshold)
+	}
+	if cfg.Security.SSHFailWindow != 5*time.Minute {
+		t.Errorf("default ssh_fail_window = %v, want 5m", cfg.Security.SSHFailWindow)
+	}
+
+	// Alert defaults.
 	if cfg.Alerts.MaxHistory != 100 {
 		t.Errorf("default max_history = %d, want 100", cfg.Alerts.MaxHistory)
 	}
+	if cfg.Alerts.Debounce.Warning != 30*time.Minute {
+		t.Errorf("default debounce.warning = %v, want 30m", cfg.Alerts.Debounce.Warning)
+	}
+	if cfg.Alerts.Debounce.Critical != 10*time.Minute {
+		t.Errorf("default debounce.critical = %v, want 10m", cfg.Alerts.Debounce.Critical)
+	}
+	if cfg.Alerts.Debounce.Security != 5*time.Minute {
+		t.Errorf("default debounce.security = %v, want 5m", cfg.Alerts.Debounce.Security)
+	}
+
+	// Email defaults.
 	if cfg.Email.SMTPPort != 587 {
 		t.Errorf("default smtp_port = %d, want 587", cfg.Email.SMTPPort)
 	}

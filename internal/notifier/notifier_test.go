@@ -106,6 +106,43 @@ func TestBuildMessage(t *testing.T) {
 	}
 }
 
+func TestSanitizeHeader(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"normal subject", "normal subject"},
+		{"inject\r\nBcc: attacker@evil.com", "injectBcc: attacker@evil.com"},
+		{"inject\nBcc: attacker@evil.com", "injectBcc: attacker@evil.com"},
+		{"inject\rBcc: attacker@evil.com", "injectBcc: attacker@evil.com"},
+		{"", ""},
+	}
+
+	for _, tt := range tests {
+		got := sanitizeHeader(tt.input)
+		if got != tt.want {
+			t.Errorf("sanitizeHeader(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestBuildMessage_HeaderInjection(t *testing.T) {
+	msg := buildMessage(
+		"from@test.com",
+		[]string{"to@test.com"},
+		"Subject\r\nBcc: attacker@evil.com",
+		"<html>body</html>",
+	)
+
+	// The injected Bcc header should not appear as a separate line.
+	lines := strings.Split(msg, "\r\n")
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Bcc:") {
+			t.Errorf("SMTP header injection not prevented: found Bcc header in %q", msg)
+		}
+	}
+}
+
 func TestEmailNotifier_SkipsWhenNotConfigured(t *testing.T) {
 	n := NewEmailNotifier(config.EmailConfig{})
 	event := alert.AlertEvent{

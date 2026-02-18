@@ -113,6 +113,57 @@ func TestDebouncer_ResolvedWithoutActiveDoesNotSend(t *testing.T) {
 	}
 }
 
+func TestDebouncer_DeescalationAllowsReescalation(t *testing.T) {
+	d := NewDebouncer(30*time.Minute, 10*time.Minute, 5*time.Minute, 100)
+	now := time.Now()
+
+	// 1. Initial WARNING → sends.
+	e1 := AlertEvent{Metric: "cpu_usage", Severity: WARNING, Timestamp: now}
+	if !d.ShouldSend(e1) {
+		t.Fatal("first WARNING should send")
+	}
+
+	// 2. Escalate to CRITICAL → sends immediately.
+	e2 := AlertEvent{Metric: "cpu_usage", Severity: CRITICAL, Timestamp: now.Add(time.Second)}
+	if !d.ShouldSend(e2) {
+		t.Fatal("escalation to CRITICAL should send")
+	}
+
+	// 3. De-escalate to WARNING (within cooldown) → blocked but updates internal severity.
+	e3 := AlertEvent{Metric: "cpu_usage", Severity: WARNING, Timestamp: now.Add(2 * time.Second)}
+	if d.ShouldSend(e3) {
+		t.Error("de-escalation within cooldown should be blocked")
+	}
+
+	// 4. Re-escalate to CRITICAL → should send as new escalation.
+	e4 := AlertEvent{Metric: "cpu_usage", Severity: CRITICAL, Timestamp: now.Add(3 * time.Second)}
+	if !d.ShouldSend(e4) {
+		t.Error("re-escalation to CRITICAL should send (severity was tracked back to WARNING)")
+	}
+}
+
+func TestDebouncer_DeescalationCooldownUsesCurrent(t *testing.T) {
+	d := NewDebouncer(30*time.Minute, 10*time.Minute, 5*time.Minute, 100)
+	now := time.Now()
+
+	// CRITICAL alert.
+	e1 := AlertEvent{Metric: "cpu_usage", Severity: CRITICAL, Timestamp: now}
+	d.ShouldSend(e1)
+
+	// De-escalate to WARNING after CRITICAL cooldown (10m) but before WARNING cooldown (30m).
+	// The WARNING should still be blocked because its own cooldown hasn't expired.
+	e2 := AlertEvent{Metric: "cpu_usage", Severity: WARNING, Timestamp: now.Add(11 * time.Minute)}
+	if d.ShouldSend(e2) {
+		t.Error("WARNING within its own cooldown should be blocked even after de-escalation")
+	}
+
+	// After WARNING cooldown (30m) → sends.
+	e3 := AlertEvent{Metric: "cpu_usage", Severity: WARNING, Timestamp: now.Add(31 * time.Minute)}
+	if !d.ShouldSend(e3) {
+		t.Error("WARNING after cooldown should send")
+	}
+}
+
 func TestDebouncer_HistoryLimit(t *testing.T) {
 	d := NewDebouncer(0, 0, 0, 5)
 

@@ -63,7 +63,11 @@ func (d *Debouncer) ShouldSend(event AlertEvent) bool {
 		return true
 	}
 
-	// Same severity: respect cooldown.
+	// Track current severity so de-escalation (CRITICAL→WARNING) is reflected.
+	// This ensures a later re-escalation (WARNING→CRITICAL) is detected.
+	entry.severity = event.Severity
+
+	// Same or lower severity: respect cooldown.
 	cd, ok := d.cooldown[event.Severity]
 	if !ok {
 		cd = 30 * time.Minute

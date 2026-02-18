@@ -120,11 +120,20 @@ func applyEnvOverrides(cfg *Config) {
 }
 
 func applyDefaults(cfg *Config) {
+	// Server defaults.
 	if cfg.Server.CheckInterval == 0 {
 		cfg.Server.CheckInterval = 10 * time.Second
 	}
-	if cfg.Thresholds.Disk.Path == "" {
-		cfg.Thresholds.Disk.Path = "/"
+	if cfg.Server.DashboardAddr == "" {
+		cfg.Server.DashboardAddr = ":9090"
+	}
+
+	// Threshold defaults (from CLAUDE.md spec).
+	if cfg.Thresholds.CPU.Warning == 0 {
+		cfg.Thresholds.CPU.Warning = 70
+	}
+	if cfg.Thresholds.CPU.Critical == 0 {
+		cfg.Thresholds.CPU.Critical = 90
 	}
 	if cfg.Thresholds.CPU.WarningDuration == 0 {
 		cfg.Thresholds.CPU.WarningDuration = 5 * time.Minute
@@ -132,6 +141,49 @@ func applyDefaults(cfg *Config) {
 	if cfg.Thresholds.CPU.CriticalDuration == 0 {
 		cfg.Thresholds.CPU.CriticalDuration = 3 * time.Minute
 	}
+	if cfg.Thresholds.Memory.Warning == 0 {
+		cfg.Thresholds.Memory.Warning = 80
+	}
+	if cfg.Thresholds.Memory.Critical == 0 {
+		cfg.Thresholds.Memory.Critical = 90
+	}
+	if cfg.Thresholds.Disk.Warning == 0 {
+		cfg.Thresholds.Disk.Warning = 80
+	}
+	if cfg.Thresholds.Disk.Critical == 0 {
+		cfg.Thresholds.Disk.Critical = 90
+	}
+	if cfg.Thresholds.Disk.Path == "" {
+		cfg.Thresholds.Disk.Path = "/"
+	}
+	if cfg.Thresholds.Temperature.Warning == 0 {
+		cfg.Thresholds.Temperature.Warning = 65
+	}
+	if cfg.Thresholds.Temperature.Critical == 0 {
+		cfg.Thresholds.Temperature.Critical = 80
+	}
+	if cfg.Thresholds.Load.WarningRatio == 0 {
+		cfg.Thresholds.Load.WarningRatio = 0.7
+	}
+	if cfg.Thresholds.Load.CriticalRatio == 0 {
+		cfg.Thresholds.Load.CriticalRatio = 1.0
+	}
+	if cfg.Thresholds.Swap.Warning == 0 {
+		cfg.Thresholds.Swap.Warning = 30
+	}
+	if cfg.Thresholds.Swap.Critical == 0 {
+		cfg.Thresholds.Swap.Critical = 50
+	}
+
+	// Security defaults.
+	if cfg.Security.SSHFailThreshold == 0 {
+		cfg.Security.SSHFailThreshold = 10
+	}
+	if cfg.Security.SSHFailWindow == 0 {
+		cfg.Security.SSHFailWindow = 5 * time.Minute
+	}
+
+	// Alert defaults.
 	if cfg.Alerts.MaxHistory == 0 {
 		cfg.Alerts.MaxHistory = 100
 	}
@@ -144,10 +196,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Alerts.Debounce.Security == 0 {
 		cfg.Alerts.Debounce.Security = 5 * time.Minute
 	}
+
+	// Email defaults.
 	if cfg.Email.SMTPPort == 0 {
 		cfg.Email.SMTPPort = 587
-	}
-	if cfg.Server.DashboardAddr == "" {
-		cfg.Server.DashboardAddr = ":9090"
 	}
 }

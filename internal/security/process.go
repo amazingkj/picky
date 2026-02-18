@@ -12,20 +12,28 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/jiin/picky/internal/alert"
 )
 
 // ProcessScanner detects hidden processes by comparing /proc PIDs with ps output.
 // Rootkits like libprocesshider.so hide processes from ps but not from /proc.
+//
+// In Docker: reads /host/proc for kernel-level PID listing and uses nsenter to
+// run ps in the host's PID namespace (where LD_PRELOAD rootkits may hide processes).
 type ProcessScanner struct {
-	procPath string // e.g. /host/proc or /proc
+	procPath    string // e.g. /host/proc or /proc
+	useNsenter bool   // true when running inside a container with host /proc mounted
 }
 
 func NewProcessScanner(procPath string) *ProcessScanner {
 	if procPath == "" {
 		procPath = "/proc"
 	}
-	return &ProcessScanner{procPath: procPath}
+	// Detect Docker: if procPath differs from /proc, we're likely in a container.
+	useNsenter := procPath != "/proc"
+	return &ProcessScanner{procPath: procPath, useNsenter: useNsenter}
 }
 
 func (p *ProcessScanner) Name() string {
@@ -45,9 +53,11 @@ func (p *ProcessScanner) Scan(ctx context.Context) ([]Finding, error) {
 		return nil, fmt.Errorf("read proc pids: %w", err)
 	}
 
-	psPIDs, err := getPsPIDs(ctx)
+	psPIDs, err := p.getPsPIDs(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("get ps pids: %w", err)
+		log.Warn().Err(err).Bool("nsenter", p.useNsenter).
+			Msg("process: failed to get ps PIDs, skipping hidden process check")
+		return nil, nil
 	}
 
 	// Find PIDs visible in /proc but not in ps output (hidden from userspace).
@@ -97,15 +107,28 @@ func (p *ProcessScanner) getProcPIDs() ([]int, error) {
 	return pids, nil
 }
 
-func getPsPIDs(ctx context.Context) ([]int, error) {
-	cmd := exec.CommandContext(ctx, "ps", "-eo", "pid", "--no-headers")
+// getPsPIDs returns PIDs from ps output. In Docker mode, uses nsenter to run
+// ps in the host's PID+mount namespace so that LD_PRELOAD rootkits can take effect.
+func (p *ProcessScanner) getPsPIDs(ctx context.Context) ([]int, error) {
+	var cmd *exec.Cmd
+	if p.useNsenter {
+		cmd = exec.CommandContext(ctx, "nsenter", "-t", "1", "-p", "-m", "--",
+			"ps", "-eo", "pid", "--no-headers")
+	} else {
+		cmd = exec.CommandContext(ctx, "ps", "-eo", "pid", "--no-headers")
+	}
+
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
 
+	return parsePsPIDs(out), nil
+}
+
+func parsePsPIDs(data []byte) []int {
 	var pids []int
-	scanner := bufio.NewScanner(bytes.NewReader(out))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		pid, err := strconv.Atoi(line)
@@ -114,7 +137,7 @@ func getPsPIDs(ctx context.Context) ([]int, error) {
 		}
 		pids = append(pids, pid)
 	}
-	return pids, nil
+	return pids
 }
 
 func (p *ProcessScanner) readCmdline(pid int) string {
@@ -124,5 +147,5 @@ func (p *ProcessScanner) readCmdline(pid int) string {
 		return ""
 	}
 	// cmdline uses null bytes as separators.
-	return strings.ReplaceAll(string(data), "\x00", " ")
+	return strings.TrimSpace(strings.ReplaceAll(string(data), "\x00", " "))
 }

@@ -162,6 +162,100 @@ func TestEngine_ResolvedAlert(t *testing.T) {
 	}
 }
 
+func TestMovingAverage_PruneReleasesMemory(t *testing.T) {
+	ma := newMovingAverage(time.Minute)
+	start := time.Now()
+
+	// Add 1000 samples over 10 minutes — only the last minute should remain.
+	for i := 0; i < 1000; i++ {
+		ts := start.Add(time.Duration(i) * 600 * time.Millisecond) // 10 min total
+		ma.Add(float64(i), ts)
+	}
+
+	now := start.Add(10 * time.Minute)
+	ma.Average(now) // triggers prune
+
+	ma.mu.Lock()
+	samplesLen := len(ma.samples)
+	samplesCap := cap(ma.samples)
+	ma.mu.Unlock()
+
+	// After prune, cap should be close to len (new allocation), not 1000.
+	if samplesCap > samplesLen*2 {
+		t.Errorf("prune did not release memory: len=%d, cap=%d", samplesLen, samplesCap)
+	}
+}
+
+func TestSustainedAbove_NotEnoughData(t *testing.T) {
+	ma := newMovingAverage(5 * time.Minute)
+	now := time.Now()
+
+	// Single sample, not enough for 1 minute duration.
+	ma.Add(95, now)
+	if ma.SustainedAbove(now, 90, time.Minute) {
+		t.Error("expected false with insufficient data")
+	}
+}
+
+func TestSustainedAbove_AllAbove(t *testing.T) {
+	ma := newMovingAverage(5 * time.Minute)
+	start := time.Now().Add(-2 * time.Minute)
+
+	// Add samples every 10s for 2 minutes, all above 90%.
+	for i := 0; i <= 12; i++ {
+		ma.Add(95, start.Add(time.Duration(i)*10*time.Second))
+	}
+
+	now := start.Add(2 * time.Minute)
+	if !ma.SustainedAbove(now, 90, time.Minute) {
+		t.Error("expected true when all samples are above threshold")
+	}
+}
+
+func TestSustainedAbove_DipBelowThreshold(t *testing.T) {
+	ma := newMovingAverage(5 * time.Minute)
+	start := time.Now().Add(-2 * time.Minute)
+
+	// 90s of high values.
+	for i := 0; i < 9; i++ {
+		ma.Add(95, start.Add(time.Duration(i)*10*time.Second))
+	}
+	// One dip below threshold.
+	ma.Add(50, start.Add(90*time.Second))
+	// Back to high.
+	for i := 10; i <= 12; i++ {
+		ma.Add(95, start.Add(time.Duration(i)*10*time.Second))
+	}
+
+	now := start.Add(2 * time.Minute)
+	if ma.SustainedAbove(now, 90, time.Minute) {
+		t.Error("expected false when there's a dip below threshold within the duration")
+	}
+}
+
+func TestEngine_CPUSpikeDoesNotTrigger(t *testing.T) {
+	n := &mockNotifier{}
+	e := newTestEngine(n)
+
+	// Simulate: 2 minutes of normal CPU, then one spike.
+	start := time.Now().Add(-2 * time.Minute)
+	for i := 0; i < 12; i++ {
+		ts := start.Add(time.Duration(i) * 10 * time.Second)
+		e.Evaluate([]collector.Metric{
+			{Name: "cpu_usage", Value: 30, Unit: "%", Timestamp: ts},
+		})
+	}
+	// Spike.
+	e.Evaluate([]collector.Metric{
+		{Name: "cpu_usage", Value: 99, Unit: "%", Timestamp: start.Add(2 * time.Minute)},
+	})
+
+	events := n.getEvents()
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events for brief spike, got %d", len(events))
+	}
+}
+
 func TestEngine_SeverityEscalation(t *testing.T) {
 	n := &mockNotifier{}
 	e := newTestEngine(n)

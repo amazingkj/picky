@@ -12,6 +12,11 @@ services:
       - /sys:/host/sys:ro
       - /etc:/host/etc:ro
       - /var/log:/host/var/log:ro
+      - /tmp:/host/tmp:ro
+      - /dev/shm:/host/dev/shm:ro
+      - /var/tmp:/host/var/tmp:ro
+      - /home:/host/home:ro
+      - /root:/host/root:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - ./config.yaml:/app/config.yaml
     healthcheck:

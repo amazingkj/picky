@@ -16,8 +16,8 @@ type CrontabScanner struct {
 	cronDirs  []string // e.g. /host/etc/cron.d, /host/var/spool/cron/crontabs
 	cronFiles []string // e.g. /host/etc/crontab
 
-	mu        sync.Mutex
-	knownHash map[string]string
+	mu         sync.Mutex
+	knownFiles map[string]fileState
 }
 
 func NewCrontabScanner(watchFiles []string) *CrontabScanner {
@@ -32,9 +32,9 @@ func NewCrontabScanner(watchFiles []string) *CrontabScanner {
 	copy(cronFiles, watchFiles)
 
 	return &CrontabScanner{
-		cronDirs:  cronDirs,
-		cronFiles: cronFiles,
-		knownHash: make(map[string]string),
+		cronDirs:   cronDirs,
+		cronFiles:  cronFiles,
+		knownFiles: make(map[string]fileState),
 	}
 }
 
@@ -74,20 +74,20 @@ func (c *CrontabScanner) Scan(ctx context.Context) ([]Finding, error) {
 	currentFiles := make(map[string]bool)
 
 	for _, path := range files {
-		hash, err := fileHash(path)
+		known, exists := c.knownFiles[path]
+		var knownPtr *fileState
+		if exists {
+			knownPtr = &known
+		}
+
+		newState, changed, err := checkFileChanged(path, knownPtr)
 		if err != nil {
 			continue // File doesn't exist or is unreadable.
 		}
 		currentFiles[path] = true
+		c.knownFiles[path] = newState
 
-		prev, known := c.knownHash[path]
-		if !known {
-			c.knownHash[path] = hash
-			continue
-		}
-
-		if hash != prev {
-			c.knownHash[path] = hash
+		if changed {
 			findings = append(findings, Finding{
 				Scanner:   "crontab_change",
 				Message:   fmt.Sprintf("crontab modified: %s", path),
@@ -98,9 +98,9 @@ func (c *CrontabScanner) Scan(ctx context.Context) ([]Finding, error) {
 	}
 
 	// Check for deleted files.
-	for path := range c.knownHash {
+	for path := range c.knownFiles {
 		if !currentFiles[path] {
-			delete(c.knownHash, path)
+			delete(c.knownFiles, path)
 			findings = append(findings, Finding{
 				Scanner:   "crontab_change",
 				Message:   fmt.Sprintf("crontab file deleted: %s", path),

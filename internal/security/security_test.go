@@ -21,7 +21,7 @@ func TestSSHScanner_AuthorizedKeysChange(t *testing.T) {
 	os.MkdirAll(sshDir, 0700)
 	os.WriteFile(filepath.Join(sshDir, "authorized_keys"), []byte("ssh-rsa AAAA testkey"), 0600)
 
-	s := NewSSHScanner(filepath.Join(dir, "auth.log"), []string{"authorized_keys"}, 10, 5*time.Minute)
+	s := NewSSHScanner(filepath.Join(dir, "auth.log"), []string{"authorized_keys"}, nil, 10, 5*time.Minute)
 	s.SetHomeDirs([]string{dir})
 
 	// First scan: baseline, no findings.
@@ -58,6 +58,35 @@ func TestSSHScanner_AuthorizedKeysChange(t *testing.T) {
 	}
 }
 
+func TestSSHScanner_SystemFileChange(t *testing.T) {
+	dir := t.TempDir()
+	passwdFile := filepath.Join(dir, "passwd")
+	os.WriteFile(passwdFile, []byte("root:x:0:0:root:/root:/bin/bash"), 0644)
+
+	s := NewSSHScanner(filepath.Join(dir, "auth.log"), nil, []string{passwdFile}, 10, 5*time.Minute)
+
+	// First scan: baseline.
+	findings := s.checkSystemFiles()
+	if len(findings) != 0 {
+		t.Errorf("expected 0 findings on baseline, got %d", len(findings))
+	}
+
+	// Modify file.
+	os.WriteFile(passwdFile, []byte("root:x:0:0:root:/root:/bin/bash\nevil:x:0:0::/tmp:/bin/sh"), 0644)
+
+	// Second scan: should detect change.
+	findings = s.checkSystemFiles()
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(findings))
+	}
+	if findings[0].Scanner != "system_file_tamper" {
+		t.Errorf("scanner = %q, want system_file_tamper", findings[0].Scanner)
+	}
+	if findings[0].Severity != alert.SECURITY {
+		t.Errorf("severity = %v, want SECURITY", findings[0].Severity)
+	}
+}
+
 func TestSSHScanner_LoginFailures(t *testing.T) {
 	dir := t.TempDir()
 	authLog := filepath.Join(dir, "auth.log")
@@ -71,7 +100,7 @@ func TestSSHScanner_LoginFailures(t *testing.T) {
 	}
 	os.WriteFile(authLog, []byte(lines), 0644)
 
-	s := NewSSHScanner(authLog, nil, 10, 5*time.Minute)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
 
 	findings, err := s.checkLoginFailures()
 	if err != nil {
@@ -95,7 +124,7 @@ func TestSSHScanner_LoginFailuresBelowThreshold(t *testing.T) {
 		now.Format("Jan  2 15:04:05"))
 	os.WriteFile(authLog, []byte(lines), 0644)
 
-	s := NewSSHScanner(authLog, nil, 10, 5*time.Minute)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
 
 	findings, err := s.checkLoginFailures()
 	if err != nil {
@@ -118,7 +147,7 @@ func TestSSHScanner_LogOffsetTracking(t *testing.T) {
 	// Write 5 failures.
 	os.WriteFile(authLog, []byte(strings.Repeat(line, 5)), 0644)
 
-	s := NewSSHScanner(authLog, nil, 10, 5*time.Minute)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
 
 	// First read: 5 failures.
 	s.checkLoginFailures()
@@ -137,25 +166,99 @@ func TestSSHScanner_LogOffsetTracking(t *testing.T) {
 }
 
 func TestParseAuthLogTimestamp(t *testing.T) {
-	ref := time.Date(2026, 2, 15, 12, 0, 0, 0, time.UTC)
+	loc := time.FixedZone("KST", 9*60*60)
+	ref := time.Date(2026, 2, 15, 12, 0, 0, 0, loc)
 
 	tests := []struct {
-		line string
-		ok   bool
+		name     string
+		line     string
+		wantZero bool
+		wantYear int
+		wantMon  time.Month
+		wantDay  int
+		wantHour int
 	}{
-		{"Feb 15 10:30:45 server sshd", true},
-		{"Feb  5 09:00:01 server sshd", true},
-		{"short", false},
+		{
+			name:     "normal timestamp",
+			line:     "Feb 15 10:30:45 server sshd",
+			wantYear: 2026, wantMon: time.February, wantDay: 15, wantHour: 10,
+		},
+		{
+			name:     "single digit day with double space",
+			line:     "Feb  5 09:00:01 server sshd",
+			wantYear: 2026, wantMon: time.February, wantDay: 5, wantHour: 9,
+		},
+		{
+			name:     "short line",
+			line:     "short",
+			wantZero: true,
+		},
+		{
+			name:     "empty line",
+			line:     "",
+			wantZero: true,
+		},
 	}
 
 	for _, tt := range tests {
-		ts := parseAuthLogTimestamp(tt.line, ref)
-		if tt.ok && ts.IsZero() {
-			t.Errorf("expected valid timestamp for %q", tt.line)
-		}
-		if !tt.ok && !ts.IsZero() {
-			t.Errorf("expected zero timestamp for %q", tt.line)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			ts := parseAuthLogTimestamp(tt.line, ref)
+			if tt.wantZero {
+				if !ts.IsZero() {
+					t.Errorf("expected zero timestamp for %q, got %v", tt.line, ts)
+				}
+				return
+			}
+			if ts.IsZero() {
+				t.Fatalf("expected valid timestamp for %q", tt.line)
+			}
+			if ts.Year() != tt.wantYear {
+				t.Errorf("year = %d, want %d", ts.Year(), tt.wantYear)
+			}
+			if ts.Month() != tt.wantMon {
+				t.Errorf("month = %v, want %v", ts.Month(), tt.wantMon)
+			}
+			if ts.Day() != tt.wantDay {
+				t.Errorf("day = %d, want %d", ts.Day(), tt.wantDay)
+			}
+			if ts.Hour() != tt.wantHour {
+				t.Errorf("hour = %d, want %d", ts.Hour(), tt.wantHour)
+			}
+			if ts.Location() != loc {
+				t.Errorf("location = %v, want %v", ts.Location(), loc)
+			}
+		})
+	}
+}
+
+func TestParseAuthLogTimestamp_YearWrap(t *testing.T) {
+	loc := time.FixedZone("KST", 9*60*60)
+	// Reference time is Jan 1, but log entry says Dec 31 → should be previous year.
+	ref := time.Date(2026, 1, 1, 0, 30, 0, 0, loc)
+
+	ts := parseAuthLogTimestamp("Dec 31 23:59:59 server sshd", ref)
+	if ts.IsZero() {
+		t.Fatal("expected valid timestamp")
+	}
+	if ts.Year() != 2025 {
+		t.Errorf("year = %d, want 2025 (year-wrap)", ts.Year())
+	}
+	if ts.Month() != time.December || ts.Day() != 31 {
+		t.Errorf("date = %v, want Dec 31", ts)
+	}
+}
+
+func TestParseAuthLogTimestamp_SameYear(t *testing.T) {
+	loc := time.FixedZone("KST", 9*60*60)
+	// Reference time is March, log entry says Feb → same year (no wrap).
+	ref := time.Date(2026, 3, 15, 12, 0, 0, 0, loc)
+
+	ts := parseAuthLogTimestamp("Feb 28 10:00:00 server sshd", ref)
+	if ts.IsZero() {
+		t.Fatal("expected valid timestamp")
+	}
+	if ts.Year() != 2026 {
+		t.Errorf("year = %d, want 2026", ts.Year())
 	}
 }
 
@@ -169,7 +272,7 @@ func TestCrontabScanner_DetectsChange(t *testing.T) {
 	s := &CrontabScanner{
 		cronDirs:  nil,
 		cronFiles: []string{cronFile},
-		knownHash: make(map[string]string),
+		knownFiles: make(map[string]fileState),
 	}
 
 	// First scan: baseline.
@@ -204,7 +307,7 @@ func TestCrontabScanner_DetectsDeletion(t *testing.T) {
 	s := &CrontabScanner{
 		cronDirs:  nil,
 		cronFiles: []string{cronFile},
-		knownHash: make(map[string]string),
+		knownFiles: make(map[string]fileState),
 	}
 
 	// Baseline.
@@ -227,7 +330,7 @@ func TestCrontabScanner_NoChangeNoFinding(t *testing.T) {
 	s := &CrontabScanner{
 		cronDirs:  nil,
 		cronFiles: []string{cronFile},
-		knownHash: make(map[string]string),
+		knownFiles: make(map[string]fileState),
 	}
 
 	s.Scan(context.Background())
@@ -330,6 +433,104 @@ func TestFilewatchScanner_NonexistentDir(t *testing.T) {
 	}
 }
 
+// --- Process Scanner ---
+
+func TestNewProcessScanner_DefaultProc(t *testing.T) {
+	p := NewProcessScanner("")
+	if p.procPath != "/proc" {
+		t.Errorf("procPath = %q, want /proc", p.procPath)
+	}
+	if p.useNsenter {
+		t.Error("useNsenter should be false for /proc")
+	}
+}
+
+func TestNewProcessScanner_HostProc(t *testing.T) {
+	p := NewProcessScanner("/host/proc")
+	if p.procPath != "/host/proc" {
+		t.Errorf("procPath = %q, want /host/proc", p.procPath)
+	}
+	if !p.useNsenter {
+		t.Error("useNsenter should be true for /host/proc")
+	}
+}
+
+func TestParsePsPIDs(t *testing.T) {
+	input := []byte("  1\n  42\n 123\n  abc\n 999\n")
+	pids := parsePsPIDs(input)
+
+	want := []int{1, 42, 123, 999}
+	if len(pids) != len(want) {
+		t.Fatalf("got %d pids, want %d", len(pids), len(want))
+	}
+	for i, pid := range pids {
+		if pid != want[i] {
+			t.Errorf("pid[%d] = %d, want %d", i, pid, want[i])
+		}
+	}
+}
+
+func TestParsePsPIDs_Empty(t *testing.T) {
+	pids := parsePsPIDs([]byte(""))
+	if len(pids) != 0 {
+		t.Errorf("expected 0 pids, got %d", len(pids))
+	}
+}
+
+func TestProcessScanner_GetProcPIDs(t *testing.T) {
+	dir := t.TempDir()
+	// Create fake /proc-like directories.
+	os.Mkdir(filepath.Join(dir, "1"), 0755)
+	os.Mkdir(filepath.Join(dir, "42"), 0755)
+	os.Mkdir(filepath.Join(dir, "self"), 0755) // non-numeric, should be skipped
+	os.WriteFile(filepath.Join(dir, "stat"), []byte("info"), 0644) // file, not dir
+
+	p := &ProcessScanner{procPath: dir}
+	pids, err := p.getProcPIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pidSet := make(map[int]bool)
+	for _, pid := range pids {
+		pidSet[pid] = true
+	}
+
+	if !pidSet[1] || !pidSet[42] {
+		t.Errorf("expected PIDs 1 and 42, got %v", pids)
+	}
+	if len(pids) != 2 {
+		t.Errorf("expected 2 PIDs, got %d", len(pids))
+	}
+}
+
+func TestProcessScanner_ReadCmdline(t *testing.T) {
+	dir := t.TempDir()
+	pidDir := filepath.Join(dir, "123")
+	os.Mkdir(pidDir, 0755)
+	// cmdline uses null bytes as separators.
+	os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte("/usr/bin/miner\x00--cpu\x00--threads=4"), 0644)
+
+	p := &ProcessScanner{procPath: dir}
+	cmd := p.readCmdline(123)
+	if cmd != "/usr/bin/miner --cpu --threads=4" {
+		t.Errorf("cmdline = %q, want %q", cmd, "/usr/bin/miner --cpu --threads=4")
+	}
+}
+
+func TestProcessScanner_ReadCmdline_Empty(t *testing.T) {
+	dir := t.TempDir()
+	pidDir := filepath.Join(dir, "1")
+	os.Mkdir(pidDir, 0755)
+	os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte(""), 0644)
+
+	p := &ProcessScanner{procPath: dir}
+	cmd := p.readCmdline(1)
+	if cmd != "" {
+		t.Errorf("expected empty cmdline for kernel thread, got %q", cmd)
+	}
+}
+
 // --- Docker Scanner ---
 
 func TestContainerName(t *testing.T) {
@@ -407,5 +608,87 @@ func TestFileHash_NotFound(t *testing.T) {
 	_, err := fileHash("/nonexistent/file")
 	if err == nil {
 		t.Error("expected error for missing file")
+	}
+}
+
+// --- checkFileChanged ---
+
+func TestCheckFileChanged_FirstTime(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test")
+	os.WriteFile(path, []byte("hello"), 0644)
+
+	state, changed, err := checkFileChanged(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Error("first check should not report changed")
+	}
+	if state.hash == "" {
+		t.Error("expected non-empty hash")
+	}
+	if state.mtime.IsZero() {
+		t.Error("expected non-zero mtime")
+	}
+}
+
+func TestCheckFileChanged_NoChange(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test")
+	os.WriteFile(path, []byte("hello"), 0644)
+
+	state, _, _ := checkFileChanged(path, nil)
+
+	// Second check with same state — mtime fast-path should skip hash.
+	state2, changed, err := checkFileChanged(path, &state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Error("unchanged file should not report changed")
+	}
+	if state2.hash != state.hash {
+		t.Error("hash should be identical")
+	}
+}
+
+func TestCheckFileChanged_ContentChanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test")
+	os.WriteFile(path, []byte("hello"), 0644)
+
+	state, _, _ := checkFileChanged(path, nil)
+
+	// Modify content — ensure mtime updates.
+	time.Sleep(10 * time.Millisecond)
+	os.WriteFile(path, []byte("world"), 0644)
+
+	_, changed, err := checkFileChanged(path, &state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Error("modified file should report changed")
+	}
+}
+
+func TestCheckFileChanged_MtimeChangedContentSame(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test")
+	os.WriteFile(path, []byte("hello"), 0644)
+
+	state, _, _ := checkFileChanged(path, nil)
+
+	// Touch file (same content, new mtime).
+	time.Sleep(10 * time.Millisecond)
+	os.WriteFile(path, []byte("hello"), 0644)
+
+	_, changed, err := checkFileChanged(path, &state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Error("same content with different mtime should not report changed")
 	}
 }

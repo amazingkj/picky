@@ -53,6 +53,76 @@ func (ma *movingAverage) Average(now time.Time) (avg float64, duration time.Dura
 	return sum / float64(len(ma.samples)), now.Sub(oldest)
 }
 
+// SustainedAbove checks if ALL samples within the given duration (looking back from now)
+// are at or above the threshold. Returns true only if:
+// 1. There is at least one sample within the duration window, AND
+// 2. The oldest sample in the full window is at least `dur` old (enough data), AND
+// 3. Every sample within the last `dur` is >= threshold.
+func (ma *movingAverage) SustainedAbove(now time.Time, threshold float64, dur time.Duration) bool {
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+	ma.prune(now)
+	return ma.sustainedAboveLocked(now, threshold, dur)
+}
+
+func (ma *movingAverage) sustainedAboveLocked(now time.Time, threshold float64, dur time.Duration) bool {
+	if len(ma.samples) == 0 {
+		return false
+	}
+
+	// Not enough data collected yet.
+	oldest := ma.samples[0].ts
+	if now.Sub(oldest) < dur {
+		return false
+	}
+
+	// Check all samples within the target duration.
+	cutoff := now.Add(-dur)
+	for _, s := range ma.samples {
+		if s.ts.Before(cutoff) {
+			continue
+		}
+		if s.value < threshold {
+			return false
+		}
+	}
+	return true
+}
+
+func (ma *movingAverage) averageLocked() float64 {
+	if len(ma.samples) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, s := range ma.samples {
+		sum += s.value
+	}
+	return sum / float64(len(ma.samples))
+}
+
+// cpuSnapshot holds the result of a single-lock CPU evaluation.
+type cpuSnapshot struct {
+	avg              float64
+	sustainedCrit    bool
+	sustainedWarning bool
+}
+
+// AddAndEvaluate adds a sample and evaluates sustained thresholds in a single lock.
+// This avoids 4 separate lock acquisitions per CPU tick.
+func (ma *movingAverage) AddAndEvaluate(value float64, now time.Time, critThreshold float64, critDur time.Duration, warnThreshold float64, warnDur time.Duration) cpuSnapshot {
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+
+	ma.samples = append(ma.samples, timedSample{value: value, ts: now})
+	ma.prune(now)
+
+	return cpuSnapshot{
+		avg:              ma.averageLocked(),
+		sustainedCrit:    ma.sustainedAboveLocked(now, critThreshold, critDur),
+		sustainedWarning: ma.sustainedAboveLocked(now, warnThreshold, warnDur),
+	}
+}
+
 func (ma *movingAverage) prune(now time.Time) {
 	cutoff := now.Add(-ma.window)
 	i := 0
@@ -60,7 +130,11 @@ func (ma *movingAverage) prune(now time.Time) {
 		i++
 	}
 	if i > 0 {
-		ma.samples = ma.samples[i:]
+		// Copy to a new slice so the old backing array can be GC'd.
+		remaining := len(ma.samples) - i
+		newSamples := make([]timedSample, remaining)
+		copy(newSamples, ma.samples[i:])
+		ma.samples = newSamples
 	}
 }
 
@@ -160,19 +234,25 @@ func (e *Engine) Evaluate(metrics []collector.Metric) {
 }
 
 func (e *Engine) evaluateCPU(m collector.Metric) {
-	e.cpuMA.Add(m.Value, m.Timestamp)
-	avg, dur := e.cpuMA.Average(m.Timestamp)
+	snap := e.cpuMA.AddAndEvaluate(
+		m.Value, m.Timestamp,
+		e.thresholds.CPU.Critical, e.thresholds.CPU.CriticalDuration,
+		e.thresholds.CPU.Warning, e.thresholds.CPU.WarningDuration,
+	)
 
 	var sev Severity
 	var threshold float64
+	var dur time.Duration
 
 	switch {
-	case avg >= e.thresholds.CPU.Critical && dur >= e.thresholds.CPU.CriticalDuration:
+	case snap.sustainedCrit:
 		sev = CRITICAL
 		threshold = e.thresholds.CPU.Critical
-	case avg >= e.thresholds.CPU.Warning && dur >= e.thresholds.CPU.WarningDuration:
+		dur = e.thresholds.CPU.CriticalDuration
+	case snap.sustainedWarning:
 		sev = WARNING
 		threshold = e.thresholds.CPU.Warning
+		dur = e.thresholds.CPU.WarningDuration
 	default:
 		e.resolveIfActive(m.Name, m.Timestamp)
 		return
@@ -180,11 +260,11 @@ func (e *Engine) evaluateCPU(m collector.Metric) {
 
 	event := AlertEvent{
 		Metric:    m.Name,
-		Value:     avg,
+		Value:     snap.avg,
 		Threshold: threshold,
 		Unit:      "%",
 		Severity:  sev,
-		Message:   fmt.Sprintf("CPU usage %.1f%% (avg over %s)", avg, dur.Round(time.Second)),
+		Message:   fmt.Sprintf("CPU usage %.1f%% (sustained over %s)", snap.avg, dur.Round(time.Second)),
 		Timestamp: m.Timestamp,
 	}
 	e.fire(event)

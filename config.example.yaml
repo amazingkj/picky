@@ -38,9 +38,9 @@ security:
   ssh_fail_threshold: 10
   ssh_fail_window: 5m
   scan_paths:
-    - /tmp
-    - /dev/shm
-    - /var/tmp
+    - /host/tmp
+    - /host/dev/shm
+    - /host/var/tmp
 
 email:
   smtp_host: "smtp.gmail.com"

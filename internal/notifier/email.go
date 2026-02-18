@@ -68,11 +68,23 @@ func (e *EmailNotifier) SendReport(subject, htmlBody string) error {
 	return sendMail(e.cfg, msg)
 }
 
+// sanitizeHeader strips CR and LF characters to prevent SMTP header injection.
+func sanitizeHeader(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}
+
 func buildMessage(from string, to []string, subject, htmlBody string) string {
+	sanitizedTo := make([]string, len(to))
+	for i, addr := range to {
+		sanitizedTo[i] = sanitizeHeader(addr)
+	}
+
 	var sb strings.Builder
-	sb.WriteString("From: " + from + "\r\n")
-	sb.WriteString("To: " + strings.Join(to, ", ") + "\r\n")
-	sb.WriteString("Subject: " + subject + "\r\n")
+	sb.WriteString("From: " + sanitizeHeader(from) + "\r\n")
+	sb.WriteString("To: " + strings.Join(sanitizedTo, ", ") + "\r\n")
+	sb.WriteString("Subject: " + sanitizeHeader(subject) + "\r\n")
 	sb.WriteString("MIME-Version: 1.0\r\n")
 	sb.WriteString("Content-Type: text/html; charset=\"UTF-8\"\r\n")
 	sb.WriteString("\r\n")
@@ -127,5 +139,8 @@ func sendMail(cfg config.EmailConfig, msg string) error {
 		return fmt.Errorf("smtp close data: %w", err)
 	}
 
-	return client.Quit()
+	if err := client.Quit(); err != nil {
+		return fmt.Errorf("smtp quit: %w", err)
+	}
+	return nil
 }
