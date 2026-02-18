@@ -3,11 +3,13 @@ package alert
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
 	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/process"
 
 	"github.com/jiin/picky/internal/collector"
 	"github.com/jiin/picky/internal/config"
@@ -258,13 +260,22 @@ func (e *Engine) evaluateCPU(m collector.Metric) {
 		return
 	}
 
+	msg := fmt.Sprintf("CPU usage %.1f%% (sustained over %s)", snap.avg, dur.Round(time.Second))
+
+	// Append top process info for critical alerts.
+	if sev == CRITICAL {
+		if topInfo := getTopProcessInfo(5); topInfo != "" {
+			msg += "\nTop processes: " + topInfo
+		}
+	}
+
 	event := AlertEvent{
 		Metric:    m.Name,
 		Value:     snap.avg,
 		Threshold: threshold,
 		Unit:      "%",
 		Severity:  sev,
-		Message:   fmt.Sprintf("CPU usage %.1f%% (sustained over %s)", snap.avg, dur.Round(time.Second)),
+		Message:   msg,
 		Timestamp: m.Timestamp,
 	}
 	e.fire(event)
@@ -398,4 +409,55 @@ func (e *Engine) resolveIfActive(metric string, ts time.Time) {
 			}
 		}
 	}
+}
+
+// getTopProcessInfo returns a short summary of top-N CPU consuming processes.
+func getTopProcessInfo(n int) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	procs, err := process.ProcessesWithContext(ctx)
+	if err != nil {
+		return ""
+	}
+
+	type procInfo struct {
+		name string
+		cpu  float64
+	}
+
+	var infos []procInfo
+	for _, p := range procs {
+		cpu, err := p.CPUPercentWithContext(ctx)
+		if err != nil || cpu == 0 {
+			continue
+		}
+		name, _ := p.NameWithContext(ctx)
+		infos = append(infos, procInfo{name: name, cpu: cpu})
+	}
+
+	sort.Slice(infos, func(i, j int) bool {
+		return infos[i].cpu > infos[j].cpu
+	})
+
+	if len(infos) > n {
+		infos = infos[:n]
+	}
+
+	var parts []string
+	for _, info := range infos {
+		parts = append(parts, fmt.Sprintf("%s(%.1f%%)", info.name, info.cpu))
+	}
+	return fmt.Sprintf("[%s]", joinStrings(parts, ", "))
+}
+
+func joinStrings(parts []string, sep string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	result := parts[0]
+	for _, p := range parts[1:] {
+		result += sep + p
+	}
+	return result
 }

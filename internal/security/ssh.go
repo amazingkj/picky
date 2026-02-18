@@ -32,6 +32,7 @@ type SSHScanner struct {
 	logMu      sync.Mutex
 	lastOffset int64 // track auth.log read position
 	failBuffer []time.Time
+	knownIPs   map[string]bool // IPs seen in successful SSH logins
 }
 
 func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles []string, failThreshold int, failWindow time.Duration) *SSHScanner {
@@ -43,6 +44,7 @@ func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles
 		failThreshold:    failThreshold,
 		failWindow:       failWindow,
 		knownFiles:       make(map[string]fileState),
+		knownIPs:         make(map[string]bool),
 	}
 }
 
@@ -72,11 +74,11 @@ func (s *SSHScanner) Scan(ctx context.Context) ([]Finding, error) {
 	sysFindings := s.checkSystemFiles()
 	findings = append(findings, sysFindings...)
 
-	failFindings, err := s.checkLoginFailures()
+	loginFindings, err := s.checkLogins()
 	if err != nil {
-		log.Debug().Err(err).Msg("ssh: login failure check failed")
+		log.Debug().Err(err).Msg("ssh: login check failed")
 	} else {
-		findings = append(findings, failFindings...)
+		findings = append(findings, loginFindings...)
 	}
 
 	return findings, nil
@@ -182,17 +184,32 @@ func (s *SSHScanner) checkAuthorizedKeys() ([]Finding, error) {
 	return findings, nil
 }
 
-func (s *SSHScanner) checkLoginFailures() ([]Finding, error) {
-	now := time.Now()
+// logEntry represents a parsed auth.log line.
+type logEntry struct {
+	ts       time.Time
+	isFail   bool
+	isAccept bool
+	ip       string
+	user     string
+}
 
-	newFailures, err := s.readNewLogEntries(now)
+func (s *SSHScanner) checkLogins() ([]Finding, error) {
+	now := time.Now()
+	var findings []Finding
+
+	entries, err := s.readNewLogEntries(now)
 	if err != nil {
 		return nil, err
 	}
 
 	s.logMu.Lock()
-	s.failBuffer = append(s.failBuffer, newFailures...)
-	// Prune entries outside the window.
+
+	// Process failures.
+	for _, e := range entries {
+		if e.isFail {
+			s.failBuffer = append(s.failBuffer, e.ts)
+		}
+	}
 	cutoff := now.Add(-s.failWindow)
 	pruned := s.failBuffer[:0]
 	for _, ts := range s.failBuffer {
@@ -201,23 +218,51 @@ func (s *SSHScanner) checkLoginFailures() ([]Finding, error) {
 		}
 	}
 	s.failBuffer = pruned
-	count := len(s.failBuffer)
+	failCount := len(s.failBuffer)
+
 	s.logMu.Unlock()
 
-	if count >= s.failThreshold {
-		return []Finding{{
+	if failCount >= s.failThreshold {
+		findings = append(findings, Finding{
 			Scanner:   "ssh_login_failure",
-			Message:   fmt.Sprintf("SSH login failures: %d in last %s (threshold: %d)", count, s.failWindow, s.failThreshold),
+			Message:   fmt.Sprintf("SSH login failures: %d in last %s (threshold: %d)", failCount, s.failWindow, s.failThreshold),
 			Severity:  alert.SECURITY,
 			Timestamp: now,
-		}}, nil
+		})
 	}
 
-	return nil, nil
+	// Process successful logins from new IPs.
+	for _, e := range entries {
+		if !e.isAccept || e.ip == "" {
+			continue
+		}
+
+		s.logMu.Lock()
+		known := s.knownIPs[e.ip]
+		if !known {
+			s.knownIPs[e.ip] = true
+		}
+		s.logMu.Unlock()
+
+		if !known {
+			msg := fmt.Sprintf("SSH login from new IP: %s", e.ip)
+			if e.user != "" {
+				msg = fmt.Sprintf("SSH login from new IP: %s (user: %s)", e.ip, e.user)
+			}
+			findings = append(findings, Finding{
+				Scanner:   "ssh_login_success",
+				Message:   msg,
+				Severity:  alert.SECURITY,
+				Timestamp: e.ts,
+			})
+		}
+	}
+
+	return findings, nil
 }
 
-// readNewLogEntries reads auth.log from the last offset and returns timestamps of failed login entries.
-func (s *SSHScanner) readNewLogEntries(ref time.Time) ([]time.Time, error) {
+// readNewLogEntries reads auth.log from the last offset and returns parsed log entries.
+func (s *SSHScanner) readNewLogEntries(ref time.Time) ([]logEntry, error) {
 	f, err := os.Open(s.authLogPath)
 	if err != nil {
 		return nil, err
@@ -230,7 +275,6 @@ func (s *SSHScanner) readNewLogEntries(ref time.Time) ([]time.Time, error) {
 	}
 
 	s.logMu.Lock()
-	// Check for log rotation (file shrunk).
 	if info.Size() < s.lastOffset {
 		s.lastOffset = 0
 	}
@@ -241,17 +285,29 @@ func (s *SSHScanner) readNewLogEntries(ref time.Time) ([]time.Time, error) {
 		return nil, err
 	}
 
-	var timestamps []time.Time
+	var entries []logEntry
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.Contains(line, "Failed password") && !strings.Contains(line, "authentication failure") {
+
+		isFail := strings.Contains(line, "Failed password") || strings.Contains(line, "authentication failure")
+		isAccept := strings.Contains(line, "Accepted ")
+
+		if !isFail && !isAccept {
 			continue
 		}
+
 		ts := parseAuthLogTimestamp(line, ref)
-		if !ts.IsZero() {
-			timestamps = append(timestamps, ts)
+		if ts.IsZero() {
+			continue
 		}
+
+		entry := logEntry{ts: ts, isFail: isFail, isAccept: isAccept}
+		if isAccept {
+			entry.ip = extractIP(line)
+			entry.user = extractUser(line)
+		}
+		entries = append(entries, entry)
 	}
 
 	newOffset, _ := f.Seek(0, io.SeekCurrent)
@@ -259,7 +315,35 @@ func (s *SSHScanner) readNewLogEntries(ref time.Time) ([]time.Time, error) {
 	s.lastOffset = newOffset
 	s.logMu.Unlock()
 
-	return timestamps, nil
+	return entries, nil
+}
+
+// extractIP extracts an IP address from an auth.log line like "Accepted publickey for user from 1.2.3.4 port 22".
+func extractIP(line string) string {
+	idx := strings.Index(line, " from ")
+	if idx == -1 {
+		return ""
+	}
+	rest := line[idx+6:]
+	spaceIdx := strings.IndexByte(rest, ' ')
+	if spaceIdx == -1 {
+		return rest
+	}
+	return rest[:spaceIdx]
+}
+
+// extractUser extracts the username from an auth.log line like "Accepted publickey for user from ...".
+func extractUser(line string) string {
+	idx := strings.Index(line, " for ")
+	if idx == -1 {
+		return ""
+	}
+	rest := line[idx+5:]
+	spaceIdx := strings.IndexByte(rest, ' ')
+	if spaceIdx == -1 {
+		return rest
+	}
+	return rest[:spaceIdx]
 }
 
 // parseAuthLogTimestamp parses syslog timestamps like "Feb 15 10:30:45" or "Feb  5 09:00:01".

@@ -102,7 +102,7 @@ func TestSSHScanner_LoginFailures(t *testing.T) {
 
 	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
 
-	findings, err := s.checkLoginFailures()
+	findings, err := s.checkLogins()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestSSHScanner_LoginFailuresBelowThreshold(t *testing.T) {
 
 	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
 
-	findings, err := s.checkLoginFailures()
+	findings, err := s.checkLogins()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestSSHScanner_LogOffsetTracking(t *testing.T) {
 	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
 
 	// First read: 5 failures.
-	s.checkLoginFailures()
+	s.checkLogins()
 
 	// Append 6 more failures (total 11, but only 6 new since offset).
 	f, _ := os.OpenFile(authLog, os.O_APPEND|os.O_WRONLY, 0644)
@@ -159,7 +159,7 @@ func TestSSHScanner_LogOffsetTracking(t *testing.T) {
 
 	// Second read: should only read the 6 new entries.
 	// Total in buffer: 5 + 6 = 11, which exceeds threshold.
-	findings, _ := s.checkLoginFailures()
+	findings, _ := s.checkLogins()
 	if len(findings) == 0 {
 		t.Fatal("expected finding after accumulated failures")
 	}
@@ -690,5 +690,341 @@ func TestCheckFileChanged_MtimeChangedContentSame(t *testing.T) {
 	}
 	if changed {
 		t.Error("same content with different mtime should not report changed")
+	}
+}
+
+// --- UFW Scanner ---
+
+func TestContainsUFWBlock(t *testing.T) {
+	tests := []struct {
+		line string
+		want bool
+	}{
+		{"Feb 15 10:00:00 server kernel: [UFW BLOCK] IN=eth0 SRC=1.2.3.4", true},
+		{"Feb 15 10:00:00 server kernel: [UFW ALLOW] IN=eth0", false},
+		{"some random log line", false},
+		{"", false},
+		{"[UFW BLOCK]", true},
+	}
+	for _, tt := range tests {
+		if got := containsUFWBlock(tt.line); got != tt.want {
+			t.Errorf("containsUFWBlock(%q) = %v, want %v", tt.line, got, tt.want)
+		}
+	}
+}
+
+func TestUFWScanner_HighBlockRate(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "kern.log")
+
+	now := time.Now()
+	var lines string
+	for i := 0; i < 15; i++ {
+		ts := now.Add(-time.Duration(i) * 10 * time.Second)
+		lines += fmt.Sprintf("%s server kernel: [UFW BLOCK] IN=eth0 SRC=1.2.3.%d\n",
+			ts.Format("Jan  2 15:04:05"), i)
+	}
+	os.WriteFile(logFile, []byte(lines), 0644)
+
+	s := NewUFWScanner(logFile, 10, 5*time.Minute)
+	findings, err := s.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(findings))
+	}
+	if findings[0].Scanner != "ufw_block_rate" {
+		t.Errorf("scanner = %q, want ufw_block_rate", findings[0].Scanner)
+	}
+}
+
+func TestUFWScanner_BelowThreshold(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "kern.log")
+
+	now := time.Now()
+	lines := fmt.Sprintf("%s server kernel: [UFW BLOCK] IN=eth0 SRC=1.2.3.4\n",
+		now.Format("Jan  2 15:04:05"))
+	os.WriteFile(logFile, []byte(lines), 0644)
+
+	s := NewUFWScanner(logFile, 10, 5*time.Minute)
+	findings, err := s.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Errorf("expected 0 findings, got %d", len(findings))
+	}
+}
+
+// --- UID0 Scanner ---
+
+func TestFindUID0Users(t *testing.T) {
+	dir := t.TempDir()
+	passwd := filepath.Join(dir, "passwd")
+	content := "root:x:0:0:root:/root:/bin/bash\n" +
+		"daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n" +
+		"evil:x:0:0::/tmp:/bin/sh\n" +
+		"nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
+	os.WriteFile(passwd, []byte(content), 0644)
+
+	users, err := findUID0Users(passwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || users[0] != "evil" {
+		t.Errorf("findUID0Users = %v, want [evil]", users)
+	}
+}
+
+func TestUID0Scanner_DetectsAndDeduplicates(t *testing.T) {
+	dir := t.TempDir()
+	passwd := filepath.Join(dir, "passwd")
+	os.WriteFile(passwd, []byte("root:x:0:0::/root:/bin/bash\nevil:x:0:0::/tmp:/bin/sh\n"), 0644)
+
+	s := NewUID0Scanner(passwd)
+
+	// First scan: detect.
+	findings, _ := s.Scan(context.Background())
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(findings))
+	}
+	if findings[0].Severity != alert.SECURITY {
+		t.Errorf("severity = %v, want SECURITY", findings[0].Severity)
+	}
+
+	// Second scan: no repeat.
+	findings, _ = s.Scan(context.Background())
+	if len(findings) != 0 {
+		t.Errorf("expected 0 findings on repeat, got %d", len(findings))
+	}
+}
+
+func TestUID0Scanner_NoUID0(t *testing.T) {
+	dir := t.TempDir()
+	passwd := filepath.Join(dir, "passwd")
+	os.WriteFile(passwd, []byte("root:x:0:0::/root:/bin/bash\nuser:x:1000:1000::/home/user:/bin/bash\n"), 0644)
+
+	s := NewUID0Scanner(passwd)
+	findings, _ := s.Scan(context.Background())
+	if len(findings) != 0 {
+		t.Errorf("expected 0 findings, got %d", len(findings))
+	}
+}
+
+// --- Network Scanner ---
+
+func TestParseHexAddr_IPv4(t *testing.T) {
+	// 0100007F:0050 = 127.0.0.1:80
+	ip, port, err := parseHexAddr("0100007F:0050")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip != "127.0.0.1" {
+		t.Errorf("ip = %q, want 127.0.0.1", ip)
+	}
+	if port != 80 {
+		t.Errorf("port = %d, want 80", port)
+	}
+}
+
+func TestParseHexAddr_MiningPort(t *testing.T) {
+	// C0A80164:0D05 = 100.1.168.192:3333
+	ip, port, err := parseHexAddr("C0A80164:0D05")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 3333 {
+		t.Errorf("port = %d, want 3333", port)
+	}
+	if ip == "" {
+		t.Error("expected non-empty IP")
+	}
+}
+
+func TestParseProcNet(t *testing.T) {
+	dir := t.TempDir()
+	tcpFile := filepath.Join(dir, "tcp")
+
+	// Simulate /proc/net/tcp content.
+	// Format: sl local_address rem_address st ...
+	// State 01 = ESTABLISHED
+	content := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 0100007F:0050 0100007F:C000 01 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0\n" +
+		"   1: 0100007F:0050 0100007F:C001 0A 00000000:00000000 00:00000000 00000000     0        0 12346 1 0000000000000000 100 0 0 10 0\n"
+	os.WriteFile(tcpFile, []byte(content), 0644)
+
+	conns, err := parseProcNet(tcpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only 1 ESTABLISHED connection (state 01); the second is LISTEN (0A).
+	// But loopback is filtered, so expect 0.
+	if len(conns) != 0 {
+		t.Errorf("expected 0 connections (loopback filtered), got %d", len(conns))
+	}
+}
+
+// --- Rootkit Scanner ---
+
+func TestRootkitScanner_DetectsLDPreload(t *testing.T) {
+	dir := t.TempDir()
+	etcDir := filepath.Join(dir, "etc")
+	procDir := filepath.Join(dir, "proc")
+	os.MkdirAll(etcDir, 0755)
+	os.MkdirAll(procDir, 0755)
+
+	// Create ld.so.preload with suspicious entry.
+	os.WriteFile(filepath.Join(etcDir, "ld.so.preload"), []byte("/lib/libprocesshider.so\n"), 0644)
+	// Empty modules file.
+	os.WriteFile(filepath.Join(procDir, "modules"), []byte(""), 0644)
+
+	s := NewRootkitScanner(etcDir, procDir)
+	findings, err := s.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(findings))
+	}
+	if findings[0].Scanner != "ld_preload_rootkit" {
+		t.Errorf("scanner = %q, want ld_preload_rootkit", findings[0].Scanner)
+	}
+}
+
+func TestRootkitScanner_DetectsSuspiciousModule(t *testing.T) {
+	dir := t.TempDir()
+	etcDir := filepath.Join(dir, "etc")
+	procDir := filepath.Join(dir, "proc")
+	os.MkdirAll(etcDir, 0755)
+	os.MkdirAll(procDir, 0755)
+
+	// No ld.so.preload.
+	// Suspicious module in /proc/modules.
+	os.WriteFile(filepath.Join(procDir, "modules"),
+		[]byte("ext4 811008 1 - Live 0xffffffffc0800000\ndiamorphine 16384 0 - Live 0xffffffffc0900000\n"), 0644)
+
+	s := NewRootkitScanner(etcDir, procDir)
+	findings, err := s.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(findings))
+	}
+	if findings[0].Scanner != "suspicious_kernel_module" {
+		t.Errorf("scanner = %q, want suspicious_kernel_module", findings[0].Scanner)
+	}
+}
+
+func TestRootkitScanner_Clean(t *testing.T) {
+	dir := t.TempDir()
+	etcDir := filepath.Join(dir, "etc")
+	procDir := filepath.Join(dir, "proc")
+	os.MkdirAll(etcDir, 0755)
+	os.MkdirAll(procDir, 0755)
+
+	os.WriteFile(filepath.Join(procDir, "modules"),
+		[]byte("ext4 811008 1 - Live 0xffffffffc0800000\n"), 0644)
+
+	s := NewRootkitScanner(etcDir, procDir)
+	findings, err := s.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Errorf("expected 0 findings for clean system, got %d", len(findings))
+	}
+}
+
+// --- SSH Login Success ---
+
+func TestSSHScanner_LoginSuccess_NewIP(t *testing.T) {
+	dir := t.TempDir()
+	authLog := filepath.Join(dir, "auth.log")
+
+	now := time.Now()
+	line := fmt.Sprintf("%s server sshd[1234]: Accepted publickey for jiin from 10.0.0.5 port 22 ssh2\n",
+		now.Format("Jan  2 15:04:05"))
+	os.WriteFile(authLog, []byte(line), 0644)
+
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
+	findings, err := s.checkLogins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding for new IP login, got %d", len(findings))
+	}
+	if findings[0].Scanner != "ssh_login_success" {
+		t.Errorf("scanner = %q, want ssh_login_success", findings[0].Scanner)
+	}
+	if !strings.Contains(findings[0].Message, "10.0.0.5") {
+		t.Errorf("message should contain IP, got: %s", findings[0].Message)
+	}
+	if !strings.Contains(findings[0].Message, "jiin") {
+		t.Errorf("message should contain username, got: %s", findings[0].Message)
+	}
+}
+
+func TestSSHScanner_LoginSuccess_KnownIP(t *testing.T) {
+	dir := t.TempDir()
+	authLog := filepath.Join(dir, "auth.log")
+
+	now := time.Now()
+	line := fmt.Sprintf("%s server sshd[1234]: Accepted publickey for jiin from 10.0.0.5 port 22 ssh2\n",
+		now.Format("Jan  2 15:04:05"))
+	os.WriteFile(authLog, []byte(line), 0644)
+
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute)
+
+	// First scan: new IP.
+	s.checkLogins()
+
+	// Append same IP login.
+	f, _ := os.OpenFile(authLog, os.O_APPEND|os.O_WRONLY, 0644)
+	f.WriteString(fmt.Sprintf("%s server sshd[5678]: Accepted publickey for jiin from 10.0.0.5 port 22 ssh2\n",
+		now.Add(time.Minute).Format("Jan  2 15:04:05")))
+	f.Close()
+
+	// Second scan: same IP, no new finding.
+	findings, _ := s.checkLogins()
+	for _, f := range findings {
+		if f.Scanner == "ssh_login_success" {
+			t.Error("expected no finding for known IP")
+		}
+	}
+}
+
+func TestExtractIP(t *testing.T) {
+	tests := []struct {
+		line string
+		want string
+	}{
+		{"Accepted publickey for jiin from 10.0.0.5 port 22 ssh2", "10.0.0.5"},
+		{"Accepted password for root from 192.168.1.100 port 54321 ssh2", "192.168.1.100"},
+		{"no match", ""},
+	}
+	for _, tt := range tests {
+		if got := extractIP(tt.line); got != tt.want {
+			t.Errorf("extractIP(%q) = %q, want %q", tt.line, got, tt.want)
+		}
+	}
+}
+
+func TestExtractUser(t *testing.T) {
+	tests := []struct {
+		line string
+		want string
+	}{
+		{"Accepted publickey for jiin from 10.0.0.5 port 22 ssh2", "jiin"},
+		{"Accepted password for root from 192.168.1.100 port 54321 ssh2", "root"},
+		{"no match", ""},
+	}
+	for _, tt := range tests {
+		if got := extractUser(tt.line); got != tt.want {
+			t.Errorf("extractUser(%q) = %q, want %q", tt.line, got, tt.want)
+		}
 	}
 }

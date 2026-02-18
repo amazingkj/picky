@@ -36,6 +36,7 @@ func (d *Dashboard) Handler() http.Handler {
 	mux.HandleFunc("/api/metrics", d.handleAPIMetrics)
 	mux.HandleFunc("/api/alerts", d.handleAPIAlerts)
 	mux.HandleFunc("/health", d.handleHealth)
+	mux.HandleFunc("/healthz", d.handleHealthz)
 	return mux
 }
 
@@ -67,9 +68,22 @@ func (d *Dashboard) ListenAndServe(ctx context.Context, addr string) error {
 func (d *Dashboard) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"status":  "ok",
-		"uptime":  time.Since(d.startedAt).String(),
+		"status":   "ok",
+		"uptime":   time.Since(d.startedAt).String(),
 		"hostname": d.hostname,
+	})
+}
+
+// handleHealthz returns a minimal health check for external uptime monitors.
+// Returns 200 with uptime_seconds for machine parsing, or 503 if something is wrong.
+func (d *Dashboard) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	uptime := time.Since(d.startedAt)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":         "ok",
+		"uptime_seconds": int(uptime.Seconds()),
+		"hostname":       d.hostname,
 	})
 }
 

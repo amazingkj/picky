@@ -41,6 +41,8 @@ security:
     - /host/tmp
     - /host/dev/shm
     - /host/var/tmp
+  ufw_block_threshold: 100
+  ufw_block_window: 5m
 
 email:
   smtp_host: "smtp.gmail.com"
@@ -50,6 +52,12 @@ email:
   from: "picky@festivallife.com"
   to:
     - "admin@example.com"
+
+# Webhook notifications (Slack, Discord, Telegram)
+# webhook:
+#   url: "https://hooks.slack.com/services/xxx/yyy/zzz"
+#   type: "slack"    # "slack", "discord", "telegram", or omit for generic JSON
+#   chat_id: ""      # required for Telegram only
 
 alerts:
   debounce:

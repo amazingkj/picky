@@ -13,6 +13,7 @@ type Config struct {
 	Thresholds ThresholdsConfig `yaml:"thresholds"`
 	Security   SecurityConfig   `yaml:"security"`
 	Email      EmailConfig      `yaml:"email"`
+	Webhook    WebhookConfig    `yaml:"webhook"`
 	Alerts     AlertsConfig     `yaml:"alerts"`
 	Report     ReportConfig     `yaml:"report"`
 }
@@ -61,11 +62,13 @@ type LoadThreshold struct {
 }
 
 type SecurityConfig struct {
-	WatchFiles       []string      `yaml:"watch_files"`
-	WatchUserFiles   []string      `yaml:"watch_user_files"`
-	SSHFailThreshold int           `yaml:"ssh_fail_threshold"`
-	SSHFailWindow    time.Duration `yaml:"ssh_fail_window"`
-	ScanPaths        []string      `yaml:"scan_paths"`
+	WatchFiles        []string      `yaml:"watch_files"`
+	WatchUserFiles    []string      `yaml:"watch_user_files"`
+	SSHFailThreshold  int           `yaml:"ssh_fail_threshold"`
+	SSHFailWindow     time.Duration `yaml:"ssh_fail_window"`
+	ScanPaths         []string      `yaml:"scan_paths"`
+	UFWBlockThreshold int           `yaml:"ufw_block_threshold"`
+	UFWBlockWindow    time.Duration `yaml:"ufw_block_window"`
 }
 
 type EmailConfig struct {
@@ -75,6 +78,12 @@ type EmailConfig struct {
 	Password string   `yaml:"password"`
 	From     string   `yaml:"from"`
 	To       []string `yaml:"to"`
+}
+
+type WebhookConfig struct {
+	URL    string `yaml:"url"`
+	Type   string `yaml:"type"`    // "slack", "discord", "telegram", or empty for generic
+	ChatID string `yaml:"chat_id"` // required for Telegram
 }
 
 type AlertsConfig struct {
@@ -181,6 +190,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Security.SSHFailWindow == 0 {
 		cfg.Security.SSHFailWindow = 5 * time.Minute
+	}
+	if cfg.Security.UFWBlockThreshold == 0 {
+		cfg.Security.UFWBlockThreshold = 100
+	}
+	if cfg.Security.UFWBlockWindow == 0 {
+		cfg.Security.UFWBlockWindow = 5 * time.Minute
 	}
 
 	// Alert defaults.
