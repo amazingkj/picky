@@ -28,6 +28,7 @@ type ThresholdsConfig struct {
 	CPU         CPUThreshold         `yaml:"cpu"`
 	Memory      PercentThreshold     `yaml:"memory"`
 	Disk        DiskThreshold        `yaml:"disk"`
+	Inode       PercentThreshold     `yaml:"inode"`
 	Temperature TemperatureThreshold `yaml:"temperature"`
 	Load        LoadThreshold        `yaml:"load"`
 	Swap        PercentThreshold     `yaml:"swap"`
@@ -116,6 +117,10 @@ func LoadConfig(path string) (*Config, error) {
 	applyEnvOverrides(cfg)
 	applyDefaults(cfg)
 
+	if err := validate(cfg); err != nil {
+		return nil, fmt.Errorf("config validation: %w", err)
+	}
+
 	return cfg, nil
 }
 
@@ -164,6 +169,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Thresholds.Disk.Path == "" {
 		cfg.Thresholds.Disk.Path = "/"
+	}
+	if cfg.Thresholds.Inode.Warning == 0 {
+		cfg.Thresholds.Inode.Warning = 80
+	}
+	if cfg.Thresholds.Inode.Critical == 0 {
+		cfg.Thresholds.Inode.Critical = 90
 	}
 	if cfg.Thresholds.Temperature.Warning == 0 {
 		cfg.Thresholds.Temperature.Warning = 65
@@ -216,4 +227,34 @@ func applyDefaults(cfg *Config) {
 	if cfg.Email.SMTPPort == 0 {
 		cfg.Email.SMTPPort = 587
 	}
+}
+
+func validate(cfg *Config) error {
+	checks := []struct {
+		name     string
+		warning  float64
+		critical float64
+	}{
+		{"cpu", cfg.Thresholds.CPU.Warning, cfg.Thresholds.CPU.Critical},
+		{"memory", cfg.Thresholds.Memory.Warning, cfg.Thresholds.Memory.Critical},
+		{"disk", cfg.Thresholds.Disk.Warning, cfg.Thresholds.Disk.Critical},
+		{"inode", cfg.Thresholds.Inode.Warning, cfg.Thresholds.Inode.Critical},
+		{"temperature", cfg.Thresholds.Temperature.Warning, cfg.Thresholds.Temperature.Critical},
+		{"swap", cfg.Thresholds.Swap.Warning, cfg.Thresholds.Swap.Critical},
+	}
+	for _, c := range checks {
+		if c.warning >= c.critical {
+			return fmt.Errorf("%s warning (%.1f) must be less than critical (%.1f)", c.name, c.warning, c.critical)
+		}
+	}
+	if cfg.Thresholds.Load.WarningRatio >= cfg.Thresholds.Load.CriticalRatio {
+		return fmt.Errorf("load warning_ratio (%.2f) must be less than critical_ratio (%.2f)",
+			cfg.Thresholds.Load.WarningRatio, cfg.Thresholds.Load.CriticalRatio)
+	}
+	if cfg.Thresholds.CPU.WarningDuration > 0 && cfg.Thresholds.CPU.CriticalDuration > 0 &&
+		cfg.Thresholds.CPU.CriticalDuration > cfg.Thresholds.CPU.WarningDuration {
+		return fmt.Errorf("cpu critical_duration (%s) must be <= warning_duration (%s)",
+			cfg.Thresholds.CPU.CriticalDuration, cfg.Thresholds.CPU.WarningDuration)
+	}
+	return nil
 }

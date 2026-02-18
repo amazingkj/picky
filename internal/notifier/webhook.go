@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -45,12 +46,8 @@ func (w *WebhookNotifier) Send(event alert.AlertEvent) error {
 	}
 
 	switch w.cfg.Type {
-	case "slack":
-		return w.sendSlack(event)
-	case "discord":
-		return w.sendDiscord(event)
-	case "telegram":
-		return w.sendTelegram(event)
+	case "slack", "discord", "telegram":
+		return w.sendChat(event)
 	default:
 		return w.sendGeneric(event)
 	}
@@ -70,34 +67,18 @@ func (w *WebhookNotifier) SendReport(subject, htmlBody string) error {
 	return w.Send(event)
 }
 
-func (w *WebhookNotifier) sendSlack(event alert.AlertEvent) error {
+func (w *WebhookNotifier) sendChat(event alert.AlertEvent) error {
 	emoji := severityEmoji(event.Severity)
 	text := formatAlertText(w.hostname, event, emoji)
 
-	payload := map[string]any{
-		"text": text,
-	}
-	return w.postJSON(payload)
-}
-
-func (w *WebhookNotifier) sendDiscord(event alert.AlertEvent) error {
-	emoji := severityEmoji(event.Severity)
-	text := formatAlertText(w.hostname, event, emoji)
-
-	payload := map[string]any{
-		"content": text,
-	}
-	return w.postJSON(payload)
-}
-
-func (w *WebhookNotifier) sendTelegram(event alert.AlertEvent) error {
-	emoji := severityEmoji(event.Severity)
-	text := formatAlertText(w.hostname, event, emoji)
-
-	payload := map[string]any{
-		"chat_id":    w.cfg.ChatID,
-		"text":       text,
-		"parse_mode": "HTML",
+	var payload map[string]any
+	switch w.cfg.Type {
+	case "slack":
+		payload = map[string]any{"text": text}
+	case "discord":
+		payload = map[string]any{"content": text}
+	case "telegram":
+		payload = map[string]any{"chat_id": w.cfg.ChatID, "text": text, "parse_mode": "HTML"}
 	}
 	return w.postJSON(payload)
 }
@@ -126,7 +107,10 @@ func (w *WebhookNotifier) postJSON(payload any) error {
 	if err != nil {
 		return fmt.Errorf("webhook request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("webhook returned status %d", resp.StatusCode)

@@ -240,3 +240,35 @@ func TestLoadConfig_InvalidYAML(t *testing.T) {
 		t.Error("expected error for invalid YAML")
 	}
 }
+
+func TestLoadConfig_ValidationFailsWarningGeCritical(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{
+			"cpu warning >= critical",
+			"server:\n  hostname: test\nthresholds:\n  cpu:\n    warning: 90\n    critical: 70\n",
+		},
+		{
+			"memory warning >= critical",
+			"server:\n  hostname: test\nthresholds:\n  memory:\n    warning: 95\n    critical: 90\n",
+		},
+		{
+			"load warning_ratio >= critical_ratio",
+			"server:\n  hostname: test\nthresholds:\n  load:\n    warning_ratio: 1.5\n    critical_ratio: 1.0\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			os.WriteFile(path, []byte(tt.yaml), 0644)
+
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Error("expected validation error")
+			}
+		})
+	}
+}

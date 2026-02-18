@@ -1,27 +1,28 @@
 package scheduler
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/jiin/picky/internal/collector"
 )
 
-func TestFormatMetricName(t *testing.T) {
+func TestMetricDisplayName(t *testing.T) {
 	tests := []struct {
 		input string
 		want  string
 	}{
-		{"cpu_usage", "CPU Usage"},
-		{"memory_usage", "Memory Usage"},
-		{"disk_usage", "Disk Usage"},
-		{"cpu_temp", "CPU Temperature"},
-		{"load_1m", "Load Average (1m)"},
+		{"cpu_usage", "CPU"},
+		{"memory_usage", "Memory"},
+		{"disk_usage", "Disk"},
+		{"cpu_temp", "Temperature"},
+		{"load_1m", "Load (1m)"},
 		{"unknown_metric", "unknown_metric"},
 	}
 	for _, tt := range tests {
-		got := formatMetricName(tt.input)
+		got := collector.MetricDisplayName(tt.input)
 		if got != tt.want {
-			t.Errorf("formatMetricName(%q) = %q, want %q", tt.input, got, tt.want)
+			t.Errorf("MetricDisplayName(%q) = %q, want %q", tt.input, got, tt.want)
 		}
 	}
 }
@@ -31,15 +32,15 @@ func TestFormatMetricValue(t *testing.T) {
 		metric collector.Metric
 		want   string
 	}{
-		{collector.Metric{Value: 45.6, Unit: "%"}, "45.6%"},
-		{collector.Metric{Value: 72.3, Unit: "°C"}, "72.3°C"},
+		{collector.Metric{Value: 45.6, Unit: "%"}, "45.6"},
+		{collector.Metric{Value: 72.3, Unit: "°C"}, "72.3"},
 		{collector.Metric{Value: 50.12, Unit: "GB"}, "50.12 GB"},
 		{collector.Metric{Value: 1.23, Unit: ""}, "1.23"},
 	}
 	for _, tt := range tests {
-		got := formatMetricValue(tt.metric)
+		got := collector.FormatMetricValue(tt.metric)
 		if got != tt.want {
-			t.Errorf("formatMetricValue(%+v) = %q, want %q", tt.metric, got, tt.want)
+			t.Errorf("FormatMetricValue(%+v) = %q, want %q", tt.metric, got, tt.want)
 		}
 	}
 }
@@ -66,7 +67,6 @@ func TestRenderReport(t *testing.T) {
 		t.Fatalf("renderReport error: %v", err)
 	}
 
-	// Verify key content is present.
 	checks := []string{
 		"testhost",
 		"2026-02-15 09:00:00",
@@ -78,7 +78,7 @@ func TestRenderReport(t *testing.T) {
 		"WARNING",
 	}
 	for _, check := range checks {
-		if !containsStr(html, check) {
+		if !strings.Contains(html, check) {
 			t.Errorf("rendered report missing %q", check)
 		}
 	}
@@ -96,23 +96,10 @@ func TestRenderReport_Empty(t *testing.T) {
 		t.Fatalf("renderReport error: %v", err)
 	}
 
-	if !containsStr(html, "empty-host") {
+	if !strings.Contains(html, "empty-host") {
 		t.Error("rendered report missing hostname")
 	}
-	if !containsStr(html, "No metrics available") {
+	if !strings.Contains(html, "No metrics available") {
 		t.Error("rendered report missing empty metrics message")
 	}
-}
-
-func containsStr(s, substr string) bool {
-	return len(s) > 0 && len(substr) > 0 && (len(s) >= len(substr)) && (s == substr || len(s) > len(substr) && findStr(s, substr))
-}
-
-func findStr(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }

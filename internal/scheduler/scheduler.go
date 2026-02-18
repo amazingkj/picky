@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -41,9 +42,18 @@ func (s *CronScheduler) Run(ctx context.Context) {
 			return
 		case <-timer.C:
 			log.Info().Msg("running scheduled task")
-			s.fn(ctx)
+			s.safeRun(ctx)
 		}
 	}
+}
+
+func (s *CronScheduler) safeRun(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error().Str("panic", fmt.Sprint(r)).Msg("scheduled task panicked")
+		}
+	}()
+	s.fn(ctx)
 }
 
 func (s *CronScheduler) nextRun(now time.Time) time.Time {

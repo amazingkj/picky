@@ -310,7 +310,10 @@ func (s *SSHScanner) readNewLogEntries(ref time.Time) ([]logEntry, error) {
 		entries = append(entries, entry)
 	}
 
-	newOffset, _ := f.Seek(0, io.SeekCurrent)
+	newOffset, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return entries, fmt.Errorf("seek offset: %w", err)
+	}
 	s.logMu.Lock()
 	s.lastOffset = newOffset
 	s.logMu.Unlock()

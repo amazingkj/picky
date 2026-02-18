@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -119,7 +120,10 @@ func (u *UFWScanner) readNewBlocks(ref time.Time) ([]time.Time, error) {
 		}
 	}
 
-	newOffset, _ := f.Seek(0, io.SeekCurrent)
+	newOffset, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return timestamps, fmt.Errorf("seek offset: %w", err)
+	}
 	u.mu.Lock()
 	u.lastOffset = newOffset
 	u.mu.Unlock()
@@ -129,11 +133,5 @@ func (u *UFWScanner) readNewBlocks(ref time.Time) ([]time.Time, error) {
 
 // containsUFWBlock checks if a log line is a UFW BLOCK entry.
 func containsUFWBlock(line string) bool {
-	// kern.log UFW entries contain "[UFW BLOCK]"
-	for i := 0; i <= len(line)-11; i++ {
-		if line[i:i+11] == "[UFW BLOCK]" {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(line, "[UFW BLOCK]")
 }

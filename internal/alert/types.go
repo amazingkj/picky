@@ -1,6 +1,9 @@
 package alert
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type Severity int
 
@@ -26,15 +29,19 @@ func (s Severity) String() string {
 	}
 }
 
+func (s Severity) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.String())
+}
+
 type AlertEvent struct {
-	Metric    string
-	Value     float64
-	Threshold float64
-	Unit      string
-	Severity  Severity
-	Message   string
-	Timestamp time.Time
-	Resolved  bool
+	Metric    string    `json:"metric"`
+	Value     float64   `json:"value"`
+	Threshold float64   `json:"threshold"`
+	Unit      string    `json:"unit"`
+	Severity  Severity  `json:"severity"`
+	Message   string    `json:"message"`
+	Timestamp time.Time `json:"timestamp"`
+	Resolved  bool      `json:"resolved"`
 }
 
 type Notifier interface {

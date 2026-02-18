@@ -6,10 +6,10 @@ import (
 )
 
 type Metric struct {
-	Name      string
-	Value     float64
-	Unit      string
-	Timestamp time.Time
+	Name      string    `json:"name"`
+	Value     float64   `json:"value"`
+	Unit      string    `json:"unit"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 type Collector interface {

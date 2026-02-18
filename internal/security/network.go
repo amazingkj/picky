@@ -154,8 +154,9 @@ func parseProcNet(path string) ([]connEntry, error) {
 			continue
 		}
 
-		// Skip loopback.
-		if ip == "127.0.0.1" || ip == "::1" || ip == "0.0.0.0" {
+		// Skip loopback and unspecified addresses.
+		parsed := net.ParseIP(ip)
+		if parsed == nil || parsed.IsLoopback() || parsed.IsUnspecified() {
 			continue
 		}
 

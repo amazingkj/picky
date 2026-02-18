@@ -5,11 +5,10 @@ import (
 	"context"
 	"fmt"
 	"html/template"
-	"sort"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/shirou/gopsutil/v4/process"
 
 	"github.com/jiin/picky/internal/alert"
 	"github.com/jiin/picky/internal/collector"
@@ -49,14 +48,29 @@ type ReportGenerator struct {
 	hostname string
 	engine   *alert.Engine
 	notifier alert.Notifier
+	sections map[string]bool
 }
 
-func NewReportGenerator(hostname string, engine *alert.Engine, notifier alert.Notifier) *ReportGenerator {
+func NewReportGenerator(hostname string, engine *alert.Engine, notifier alert.Notifier, sections []string) *ReportGenerator {
+	smap := make(map[string]bool, len(sections))
+	for _, s := range sections {
+		smap[s] = true
+	}
 	return &ReportGenerator{
 		hostname: hostname,
 		engine:   engine,
 		notifier: notifier,
+		sections: smap,
 	}
+}
+
+// includeSection returns true if the section should be included.
+// If no sections are configured, all sections are included.
+func (r *ReportGenerator) includeSection(name string) bool {
+	if len(r.sections) == 0 {
+		return true
+	}
+	return r.sections[name]
 }
 
 // Generate creates and sends the daily report.
@@ -108,115 +122,52 @@ func (r *ReportGenerator) collectReportData(ctx context.Context) ReportData {
 	}
 
 	// System metrics.
-	metrics := r.engine.LatestMetrics()
-	metricOrder := []string{"cpu_usage", "memory_usage", "disk_usage", "swap_usage", "cpu_temp", "load_1m", "inode_usage"}
-	for _, name := range metricOrder {
-		if m, ok := metrics[name]; ok {
-			data.Metrics = append(data.Metrics, metricRow{
-				Name:  formatMetricName(name),
-				Value: formatMetricValue(m),
-			})
+	if r.includeSection("system_overview") {
+		metrics := r.engine.LatestMetrics()
+		for _, name := range collector.MetricOrder {
+			if m, ok := metrics[name]; ok {
+				data.Metrics = append(data.Metrics, metricRow{
+					Name:  collector.MetricDisplayName(name),
+					Value: collector.FormatMetricValue(m),
+				})
+			}
 		}
 	}
 
 	// Top processes by CPU.
-	data.TopProcesses = getTopProcesses(ctx, 10)
-
-	// Alert history summary.
-	history := r.engine.AlertHistory()
-	for _, h := range history {
-		data.AlertCounts[h.Severity.String()]++
-		data.AlertSummary = append(data.AlertSummary, alertRow{
-			Time:     h.Timestamp.Format("15:04:05"),
-			Severity: h.Severity.String(),
-			Metric:   h.Metric,
-			Message:  h.Message,
-		})
+	if r.includeSection("top_processes") {
+		for _, p := range collector.GetTopProcesses(ctx, 10) {
+			data.TopProcesses = append(data.TopProcesses, processRow{
+				PID:  p.PID,
+				Name: p.Name,
+				CPU:  fmt.Sprintf("%.1f%%", p.CPU),
+				Mem:  fmt.Sprintf("%.1f%%", p.Mem),
+			})
+		}
 	}
 
-	// Show most recent 20 alerts.
-	if len(data.AlertSummary) > 20 {
-		data.AlertSummary = data.AlertSummary[len(data.AlertSummary)-20:]
+	// Alert history summary.
+	if r.includeSection("security_summary") {
+		history := r.engine.AlertHistory()
+		for _, h := range history {
+			data.AlertCounts[strings.ToLower(h.Severity.String())]++
+			data.AlertSummary = append(data.AlertSummary, alertRow{
+				Time:     h.Timestamp.Format("15:04:05"),
+				Severity: h.Severity.String(),
+				Metric:   h.Metric,
+				Message:  h.Message,
+			})
+		}
+
+		// Show most recent 20 alerts.
+		if len(data.AlertSummary) > 20 {
+			data.AlertSummary = data.AlertSummary[len(data.AlertSummary)-20:]
+		}
 	}
 
 	return data
 }
 
-func getTopProcesses(ctx context.Context, n int) []processRow {
-	procs, err := process.ProcessesWithContext(ctx)
-	if err != nil {
-		return nil
-	}
-
-	type procInfo struct {
-		pid  int32
-		name string
-		cpu  float64
-		mem  float32
-	}
-
-	var infos []procInfo
-	for _, p := range procs {
-		cpu, err := p.CPUPercentWithContext(ctx)
-		if err != nil {
-			continue
-		}
-		mem, err := p.MemoryPercentWithContext(ctx)
-		if err != nil {
-			continue
-		}
-		name, _ := p.NameWithContext(ctx)
-		infos = append(infos, procInfo{pid: p.Pid, name: name, cpu: cpu, mem: mem})
-	}
-
-	sort.Slice(infos, func(i, j int) bool {
-		return infos[i].cpu > infos[j].cpu
-	})
-
-	if len(infos) > n {
-		infos = infos[:n]
-	}
-
-	var rows []processRow
-	for _, info := range infos {
-		rows = append(rows, processRow{
-			PID:  info.pid,
-			Name: info.name,
-			CPU:  fmt.Sprintf("%.1f%%", info.cpu),
-			Mem:  fmt.Sprintf("%.1f%%", info.mem),
-		})
-	}
-	return rows
-}
-
-func formatMetricName(name string) string {
-	names := map[string]string{
-		"cpu_usage":    "CPU Usage",
-		"memory_usage": "Memory Usage",
-		"disk_usage":   "Disk Usage",
-		"swap_usage":   "Swap Usage",
-		"cpu_temp":     "CPU Temperature",
-		"load_1m":      "Load Average (1m)",
-		"inode_usage":  "Inode Usage",
-	}
-	if pretty, ok := names[name]; ok {
-		return pretty
-	}
-	return name
-}
-
-func formatMetricValue(m collector.Metric) string {
-	if m.Unit == "°C" {
-		return fmt.Sprintf("%.1f%s", m.Value, m.Unit)
-	}
-	if m.Unit == "%" {
-		return fmt.Sprintf("%.1f%%", m.Value)
-	}
-	if m.Unit == "GB" {
-		return fmt.Sprintf("%.2f GB", m.Value)
-	}
-	return fmt.Sprintf("%.2f%s", m.Value, m.Unit)
-}
 
 var reportTemplate = template.Must(template.New("report").Parse(`<!DOCTYPE html>
 <html>

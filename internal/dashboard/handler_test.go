@@ -29,9 +29,20 @@ func newTestEngine() *alert.Engine {
 	)
 }
 
+func testThresholds() config.ThresholdsConfig {
+	return config.ThresholdsConfig{
+		CPU:         config.CPUThreshold{Warning: 70, Critical: 90},
+		Memory:      config.PercentThreshold{Warning: 80, Critical: 90},
+		Disk:        config.DiskThreshold{Warning: 80, Critical: 90, Path: "/"},
+		Temperature: config.TemperatureThreshold{Warning: 65, Critical: 80},
+		Load:        config.LoadThreshold{WarningRatio: 0.7, CriticalRatio: 1.0},
+		Swap:        config.PercentThreshold{Warning: 30, Critical: 50},
+	}
+}
+
 func TestHealthEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine)
+	dash := New("testhost", engine, testThresholds())
 
 	req := httptest.NewRequest("GET", "/health", nil)
 	w := httptest.NewRecorder()
@@ -60,7 +71,7 @@ func TestHealthEndpoint(t *testing.T) {
 
 func TestAPIMetricsEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine)
+	dash := New("testhost", engine, testThresholds())
 
 	req := httptest.NewRequest("GET", "/api/metrics", nil)
 	w := httptest.NewRecorder()
@@ -84,7 +95,7 @@ func TestAPIMetricsEndpoint(t *testing.T) {
 
 func TestAPIAlertsEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine)
+	dash := New("testhost", engine, testThresholds())
 
 	req := httptest.NewRequest("GET", "/api/alerts", nil)
 	w := httptest.NewRecorder()
@@ -103,7 +114,7 @@ func TestAPIAlertsEndpoint(t *testing.T) {
 
 func TestIndexPage(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine)
+	dash := New("testhost", engine, testThresholds())
 
 	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
@@ -130,7 +141,7 @@ func TestIndexPage(t *testing.T) {
 
 func TestIndexPage_NotFound(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine)
+	dash := New("testhost", engine, testThresholds())
 
 	req := httptest.NewRequest("GET", "/nonexistent", nil)
 	w := httptest.NewRecorder()
@@ -143,6 +154,9 @@ func TestIndexPage_NotFound(t *testing.T) {
 }
 
 func TestMetricClass(t *testing.T) {
+	engine := newTestEngine()
+	d := New("testhost", engine, testThresholds())
+
 	tests := []struct {
 		name  string
 		value float64
@@ -155,10 +169,10 @@ func TestMetricClass(t *testing.T) {
 		{"cpu_temp", 70, "warning"},
 		{"cpu_temp", 85, "critical"},
 		{"load_1m", 0.5, "ok"},
-		{"load_1m", 15.0, "ok"},  // load is not percentage-based
+		{"load_1m", 15.0, "ok"}, // load is not percentage-based
 	}
 	for _, tt := range tests {
-		got := metricClass(tt.name, tt.value)
+		got := d.metricClass(tt.name, tt.value)
 		if got != tt.want {
 			t.Errorf("metricClass(%q, %.0f) = %q, want %q", tt.name, tt.value, got, tt.want)
 		}
@@ -183,11 +197,3 @@ func TestSeverityClass(t *testing.T) {
 	}
 }
 
-func TestFormatName(t *testing.T) {
-	if formatName("cpu_usage") != "CPU" {
-		t.Error("formatName(cpu_usage) should return CPU")
-	}
-	if formatName("unknown") != "unknown" {
-		t.Error("formatName(unknown) should return as-is")
-	}
-}

@@ -133,6 +133,7 @@ func sendMail(cfg config.EmailConfig, msg string) error {
 		return fmt.Errorf("smtp data: %w", err)
 	}
 	if _, err := w.Write([]byte(msg)); err != nil {
+		w.Close()
 		return fmt.Errorf("smtp write: %w", err)
 	}
 	if err := w.Close(); err != nil {
