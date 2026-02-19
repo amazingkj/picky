@@ -140,11 +140,12 @@ func (ma *movingAverage) prune(now time.Time) {
 
 // Engine evaluates metrics against thresholds and triggers notifications.
 type Engine struct {
-	thresholds config.ThresholdsConfig
-	debouncer  *Debouncer
-	notifier   Notifier
-	cpuMA      *movingAverage
-	numCPU     int
+	thresholdsMu sync.RWMutex
+	thresholds   config.ThresholdsConfig
+	debouncer    *Debouncer
+	notifier     Notifier
+	cpuMA        *movingAverage
+	numCPU       int
 
 	// activeAlerts tracks metrics currently in alert state for RESOLVED detection.
 	mu           sync.Mutex
@@ -182,9 +183,9 @@ func NewEngine(thresholds config.ThresholdsConfig, alertsCfg config.AlertsConfig
 
 // UpdateThresholds safely replaces the threshold config at runtime.
 func (e *Engine) UpdateThresholds(t config.ThresholdsConfig) {
-	e.mu.Lock()
+	e.thresholdsMu.Lock()
 	e.thresholds = t
-	e.mu.Unlock()
+	e.thresholdsMu.Unlock()
 }
 
 // detectCPUCount returns the number of logical CPUs visible to the host.
@@ -220,31 +221,36 @@ func (e *Engine) Evaluate(metrics []collector.Metric) {
 	}
 	e.metricsMu.Unlock()
 
+	// Snapshot thresholds once to avoid holding the lock for the entire evaluation.
+	e.thresholdsMu.RLock()
+	t := e.thresholds
+	e.thresholdsMu.RUnlock()
+
 	for _, m := range metrics {
 		switch m.Name {
 		case "cpu_usage":
-			e.evaluateCPU(m)
+			e.evaluateCPU(m, t)
 		case "memory_usage":
-			e.evaluateSimple(m, e.thresholds.Memory.Warning, e.thresholds.Memory.Critical)
+			e.evaluateSimple(m, t.Memory.Warning, t.Memory.Critical)
 		case "disk_usage":
-			e.evaluateSimple(m, e.thresholds.Disk.Warning, e.thresholds.Disk.Critical)
+			e.evaluateSimple(m, t.Disk.Warning, t.Disk.Critical)
 		case "inode_usage":
-			e.evaluateSimple(m, e.thresholds.Inode.Warning, e.thresholds.Inode.Critical)
+			e.evaluateSimple(m, t.Inode.Warning, t.Inode.Critical)
 		case "swap_usage":
-			e.evaluateSimple(m, e.thresholds.Swap.Warning, e.thresholds.Swap.Critical)
+			e.evaluateSimple(m, t.Swap.Warning, t.Swap.Critical)
 		case "cpu_temp":
-			e.evaluateSimple(m, e.thresholds.Temperature.Warning, e.thresholds.Temperature.Critical)
+			e.evaluateSimple(m, t.Temperature.Warning, t.Temperature.Critical)
 		case "load_1m":
-			e.evaluateLoad(m)
+			e.evaluateLoad(m, t)
 		}
 	}
 }
 
-func (e *Engine) evaluateCPU(m collector.Metric) {
+func (e *Engine) evaluateCPU(m collector.Metric, t config.ThresholdsConfig) {
 	snap := e.cpuMA.AddAndEvaluate(
 		m.Value, m.Timestamp,
-		e.thresholds.CPU.Critical, e.thresholds.CPU.CriticalDuration,
-		e.thresholds.CPU.Warning, e.thresholds.CPU.WarningDuration,
+		t.CPU.Critical, t.CPU.CriticalDuration,
+		t.CPU.Warning, t.CPU.WarningDuration,
 	)
 
 	var sev Severity
@@ -254,26 +260,18 @@ func (e *Engine) evaluateCPU(m collector.Metric) {
 	switch {
 	case snap.sustainedCrit:
 		sev = CRITICAL
-		threshold = e.thresholds.CPU.Critical
-		dur = e.thresholds.CPU.CriticalDuration
+		threshold = t.CPU.Critical
+		dur = t.CPU.CriticalDuration
 	case snap.sustainedWarning:
 		sev = WARNING
-		threshold = e.thresholds.CPU.Warning
-		dur = e.thresholds.CPU.WarningDuration
+		threshold = t.CPU.Warning
+		dur = t.CPU.WarningDuration
 	default:
 		e.resolveIfActive(m.Name, m.Timestamp)
 		return
 	}
 
 	msg := fmt.Sprintf("CPU usage %.1f%% (sustained over %s)", snap.avg, dur.Round(time.Second))
-
-	// Append top process info for critical alerts.
-	if sev == CRITICAL {
-		procs := collector.GetTopProcesses(context.Background(), 5)
-		if topInfo := collector.FormatTopProcesses(procs); topInfo != "" {
-			msg += "\nTop processes: " + topInfo
-		}
-	}
 
 	event := AlertEvent{
 		Metric:    m.Name,
@@ -305,14 +303,6 @@ func (e *Engine) evaluateSimple(m collector.Metric, warn, crit float64) {
 
 	msg := fmt.Sprintf("%s at %.1f%s (threshold: %.1f%s)", m.Name, m.Value, m.Unit, threshold, m.Unit)
 
-	// CPU 관련 알림(온도, 사용률 등)에 top process 정보 포함.
-	if (m.Name == "cpu_temp" || m.Name == "cpu_usage") && sev >= WARNING {
-		procs := collector.GetTopProcesses(context.Background(), 5)
-		if topInfo := collector.FormatTopProcesses(procs); topInfo != "" {
-			msg += "\nTop processes: " + topInfo
-		}
-	}
-
 	event := AlertEvent{
 		Metric:    m.Name,
 		Value:     m.Value,
@@ -325,9 +315,9 @@ func (e *Engine) evaluateSimple(m collector.Metric, warn, crit float64) {
 	e.fire(event)
 }
 
-func (e *Engine) evaluateLoad(m collector.Metric) {
-	warnThreshold := float64(e.numCPU) * e.thresholds.Load.WarningRatio
-	critThreshold := float64(e.numCPU) * e.thresholds.Load.CriticalRatio
+func (e *Engine) evaluateLoad(m collector.Metric, t config.ThresholdsConfig) {
+	warnThreshold := float64(e.numCPU) * t.Load.WarningRatio
+	critThreshold := float64(e.numCPU) * t.Load.CriticalRatio
 
 	var sev Severity
 	var threshold float64

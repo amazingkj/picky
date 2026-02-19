@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"html/template"
 	"net/http"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -12,30 +14,36 @@ import (
 	"github.com/jiin/picky/internal/alert"
 	"github.com/jiin/picky/internal/collector"
 	"github.com/jiin/picky/internal/config"
+	"github.com/jiin/picky/internal/security"
 )
 
 // Dashboard serves a lightweight web status page.
 type Dashboard struct {
-	hostname    string
-	engine      *alert.Engine
-	thresholds  config.ThresholdsConfig
-	metricStore *collector.MetricStore
-	startedAt   time.Time
+	hostname      string
+	engine        *alert.Engine
+	mu            sync.RWMutex
+	thresholds    config.ThresholdsConfig
+	metricStore   *collector.MetricStore
+	dockerScanner *security.DockerScanner
+	startedAt     time.Time
 }
 
-func New(hostname string, engine *alert.Engine, thresholds config.ThresholdsConfig, store *collector.MetricStore) *Dashboard {
+func New(hostname string, engine *alert.Engine, thresholds config.ThresholdsConfig, store *collector.MetricStore, docker *security.DockerScanner) *Dashboard {
 	return &Dashboard{
-		hostname:    hostname,
-		engine:      engine,
-		thresholds:  thresholds,
-		metricStore: store,
-		startedAt:   time.Now(),
+		hostname:      hostname,
+		engine:        engine,
+		thresholds:    thresholds,
+		metricStore:   store,
+		dockerScanner: docker,
+		startedAt:     time.Now(),
 	}
 }
 
 // UpdateThresholds safely replaces thresholds at runtime.
 func (d *Dashboard) UpdateThresholds(t config.ThresholdsConfig) {
+	d.mu.Lock()
 	d.thresholds = t
+	d.mu.Unlock()
 }
 
 // Handler returns an http.Handler with all dashboard routes.
@@ -45,6 +53,7 @@ func (d *Dashboard) Handler() http.Handler {
 	mux.HandleFunc("/api/metrics", d.handleAPIMetrics)
 	mux.HandleFunc("/api/metrics/history", d.handleAPIMetricsHistory)
 	mux.HandleFunc("/api/alerts", d.handleAPIAlerts)
+	mux.HandleFunc("/api/containers", d.handleAPIContainers)
 	mux.HandleFunc("/health", d.handleHealth)
 	mux.HandleFunc("/healthz", d.handleHealthz)
 	return mux
@@ -104,11 +113,17 @@ func (d *Dashboard) handleAPIMetrics(w http.ResponseWriter, r *http.Request) {
 
 func (d *Dashboard) handleAPIMetricsHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if d.metricStore != nil {
-		json.NewEncoder(w).Encode(d.metricStore.AllHistory())
-	} else {
+	if d.metricStore == nil {
 		w.Write([]byte("{}"))
+		return
 	}
+	limit := 360 // default: 1h at 10s intervals
+	if q := r.URL.Query().Get("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	json.NewEncoder(w).Encode(d.metricStore.RecentHistory(limit))
 }
 
 func (d *Dashboard) handleAPIAlerts(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +133,21 @@ func (d *Dashboard) handleAPIAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(history)
+}
+
+func (d *Dashboard) handleAPIContainers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if d.dockerScanner == nil {
+		w.Write([]byte("[]"))
+		return
+	}
+	containers, err := d.dockerScanner.ListContainers(r.Context())
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to list containers for dashboard")
+		w.Write([]byte("[]"))
+		return
+	}
+	json.NewEncoder(w).Encode(containers)
 }
 
 type indexData struct {
@@ -156,12 +186,16 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 	metrics := d.engine.LatestMetrics()
 	history := d.engine.AlertHistory()
 
+	d.mu.RLock()
+	thresholds := d.thresholds
+	d.mu.RUnlock()
+
 	data := indexData{
 		Hostname:      d.hostname,
 		Uptime:        time.Since(d.startedAt).Round(time.Second).String(),
 		OverallStatus: "ok",
 		UpdatedAt:     time.Now().Format("15:04:05"),
-		Thresholds:    d.thresholds,
+		Thresholds:    thresholds,
 	}
 
 	for _, name := range collector.MetricOrder {
@@ -214,20 +248,24 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Dashboard) metricClass(name string, value float64) string {
+	d.mu.RLock()
+	t := d.thresholds
+	d.mu.RUnlock()
+
 	var warn, crit float64
 	switch name {
 	case "cpu_usage":
-		warn, crit = d.thresholds.CPU.Warning, d.thresholds.CPU.Critical
+		warn, crit = t.CPU.Warning, t.CPU.Critical
 	case "memory_usage":
-		warn, crit = d.thresholds.Memory.Warning, d.thresholds.Memory.Critical
+		warn, crit = t.Memory.Warning, t.Memory.Critical
 	case "disk_usage":
-		warn, crit = d.thresholds.Disk.Warning, d.thresholds.Disk.Critical
+		warn, crit = t.Disk.Warning, t.Disk.Critical
 	case "inode_usage":
-		warn, crit = d.thresholds.Inode.Warning, d.thresholds.Inode.Critical
+		warn, crit = t.Inode.Warning, t.Inode.Critical
 	case "swap_usage":
-		warn, crit = d.thresholds.Swap.Warning, d.thresholds.Swap.Critical
+		warn, crit = t.Swap.Warning, t.Swap.Critical
 	case "cpu_temp":
-		warn, crit = d.thresholds.Temperature.Warning, d.thresholds.Temperature.Critical
+		warn, crit = t.Temperature.Warning, t.Temperature.Critical
 	case "load_1m":
 		return "ok" // Load is ratio-based, not directly comparable.
 	default:
@@ -288,6 +326,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;flex-wrap:wrap;gap:12px}
 .header-left{display:flex;align-items:center;gap:12px}
 .header h1{font-size:22px;color:#f8fafc;white-space:nowrap}
+.header-right{display:flex;align-items:center;gap:16px}
 .status-dot{width:12px;height:12px;border-radius:50%;display:inline-block;flex-shrink:0}
 .status-dot.ok{background:#4ade80;box-shadow:0 0 8px #4ade8066}
 .status-dot.warning{background:#fbbf24;box-shadow:0 0 8px #fbbf2466}
@@ -297,9 +336,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .meta span{color:#94a3b8}
 #ago{color:#94a3b8}
 
+/* Notification Toggle */
+.notif-toggle{background:#334155;border:none;color:#94a3b8;padding:5px 10px;border-radius:6px;font-size:12px;cursor:pointer;white-space:nowrap;transition:background .2s,color .2s}
+.notif-toggle.on{background:#065f46;color:#6ee7b7}
+.notif-toggle:hover{background:#475569}
+
 /* Metric Cards */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;margin-bottom:24px}
-.card{background:#1e293b;border-radius:8px;padding:14px 16px;position:relative;overflow:hidden;border-left:3px solid #334155;transition:border-color .3s}
+.card{background:#1e293b;border-radius:8px;padding:14px 16px;position:relative;overflow:hidden;border-left:3px solid #334155;transition:border-color .3s;cursor:pointer}
+.card:hover{background:#253347}
 .card.ok{border-left-color:#4ade80}
 .card.warning{border-left-color:#fbbf24}
 .card.critical{border-left-color:#f87171}
@@ -319,6 +364,37 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .card.ok .spark path{stroke:#4ade8066}
 .card.warning .spark path{stroke:#fbbf2466}
 .card.critical .spark path{stroke:#f8717166}
+
+/* Modal */
+.modal-overlay{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.7);z-index:100;justify-content:center;align-items:center}
+.modal-overlay.active{display:flex}
+.modal{background:#1e293b;border-radius:12px;padding:24px;width:90%;max-width:700px;position:relative}
+.modal-close{position:absolute;top:12px;right:16px;background:none;border:none;color:#94a3b8;font-size:20px;cursor:pointer}
+.modal-close:hover{color:#f8fafc}
+.modal h3{font-size:16px;color:#f8fafc;margin-bottom:16px}
+.modal-range{display:flex;gap:8px;margin-bottom:16px}
+.modal-range button{background:#334155;border:none;color:#94a3b8;padding:4px 12px;border-radius:4px;font-size:12px;cursor:pointer}
+.modal-range button.active{background:#3b82f6;color:#fff}
+.chart-container{position:relative}
+.chart-tooltip{position:absolute;display:none;background:#0f172a;border:1px solid #475569;border-radius:4px;padding:6px 10px;font-size:12px;color:#e2e8f0;pointer-events:none;white-space:nowrap;z-index:10}
+
+/* Containers */
+.container-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px}
+.container-card{background:#0f172a;border-radius:6px;padding:12px;display:flex;align-items:center;gap:10px}
+.container-badge{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.container-badge.running{background:#4ade80}
+.container-badge.exited,.container-badge.dead{background:#f87171}
+.container-badge.paused,.container-badge.restarting{background:#fbbf24}
+.container-name{font-size:13px;font-weight:600;color:#e2e8f0}
+.container-status{font-size:11px;color:#64748b}
+
+/* Filter bar */
+.filter-bar{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
+.filter-btn{background:#334155;border:none;color:#94a3b8;padding:4px 10px;border-radius:4px;font-size:11px;cursor:pointer;text-transform:uppercase;font-weight:600}
+.filter-btn.active{background:#3b82f6;color:#fff}
+.filter-btn:hover{background:#475569}
+.filter-search{background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:5px 10px;border-radius:4px;font-size:12px;width:180px}
+.filter-search::placeholder{color:#475569}
 
 /* Sections */
 .sections{display:grid;grid-template-columns:1fr;gap:16px}
@@ -344,6 +420,7 @@ tr:hover td{background:#ffffff06}
 @media(max-width:640px){
   body{padding:12px}
   .header{flex-direction:column;align-items:flex-start}
+  .header-right{flex-direction:column;align-items:flex-start}
   .meta{text-align:left}
   .grid{grid-template-columns:repeat(2,1fr);gap:8px}
   .card .value{font-size:22px}
@@ -352,6 +429,8 @@ tr:hover td{background:#ffffff06}
   th,td{padding:6px}
   .msg-cell{max-width:180px}
   .hide-mobile{display:none}
+  .modal{width:95%;padding:16px}
+  .container-grid{grid-template-columns:1fr}
 }
 @media(max-width:380px){
   .grid{grid-template-columns:1fr}
@@ -364,9 +443,12 @@ tr:hover td{background:#ffffff06}
     <span class="status-dot {{.OverallStatus}}"></span>
     <h1>Picky &mdash; {{.Hostname}}</h1>
   </div>
-  <div class="meta">
-    Uptime: <span>{{.Uptime}}</span><br>
-    Updated: <span id="updated-time">{{.UpdatedAt}}</span> &middot; <span id="ago">0s ago</span>
+  <div class="header-right">
+    <button class="notif-toggle" id="notif-toggle" title="Browser push notifications">Notify OFF</button>
+    <div class="meta">
+      Uptime: <span>{{.Uptime}}</span><br>
+      Updated: <span id="updated-time">{{.UpdatedAt}}</span> &middot; <span id="ago">0s ago</span>
+    </div>
   </div>
 </div>
 
@@ -382,6 +464,13 @@ tr:hover td{background:#ffffff06}
 </div>
 
 <div class="sections">
+  <div class="section" id="containers-section">
+    <h2><span class="icon">&#x1F4E6;</span> Containers <span class="count" id="container-count">0</span></h2>
+    <div class="container-grid" id="container-grid">
+      <p class="empty">Loading...</p>
+    </div>
+  </div>
+
   {{if .SecurityEvents}}
   <div class="section" id="security-section">
     <h2><span class="icon">&#x26A0;</span> Security Events <span class="count">{{len .SecurityEvents}}</span></h2>
@@ -401,8 +490,16 @@ tr:hover td{background:#ffffff06}
 
   <div class="section" id="alerts-section">
     <h2><span class="icon">&#x1F514;</span> Recent Alerts {{if .Alerts}}<span class="count">{{len .Alerts}}</span>{{end}}</h2>
+    <div class="filter-bar" id="alert-filter-bar">
+      <button class="filter-btn active" data-filter="all">All</button>
+      <button class="filter-btn" data-filter="critical">Critical</button>
+      <button class="filter-btn" data-filter="warning">Warning</button>
+      <button class="filter-btn" data-filter="security">Security</button>
+      <button class="filter-btn" data-filter="info">Info</button>
+      <input class="filter-search" id="alert-search" type="text" placeholder="Search alerts...">
+    </div>
     {{if .Alerts}}
-    <table>
+    <table id="alerts-table">
       <tr><th>Time</th><th>Severity</th><th class="hide-mobile">Metric</th><th>Message</th></tr>
       {{range .Alerts}}
       <tr>
@@ -419,18 +516,90 @@ tr:hover td{background:#ffffff06}
   </div>
 </div>
 
+<!-- Chart modal -->
+<div class="modal-overlay" id="chart-modal">
+  <div class="modal">
+    <button class="modal-close" id="chart-close">&times;</button>
+    <h3 id="chart-title">Metric</h3>
+    <div class="modal-range" id="chart-range">
+      <button data-hours="1">1h</button>
+      <button data-hours="6">6h</button>
+      <button data-hours="24" class="active">24h</button>
+    </div>
+    <div class="chart-container">
+      <svg id="chart-svg" width="100%" height="300" viewBox="0 0 600 300"></svg>
+      <div class="chart-tooltip" id="chart-tooltip"></div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   var lastUpdate = Date.now();
+  var historyData = {};
+  var fullHistoryData = {};
+  var allAlerts = [];
+  var prevAlertIds = {};
+  var currentFilter = 'all';
+  var currentSearch = '';
 
-  // "Updated X seconds ago" counter.
+  // -- Push Notification --
+  var notifEnabled = localStorage.getItem('picky_notif') === 'on';
+  var notifBtn = document.getElementById('notif-toggle');
+
+  function updateNotifBtn(){
+    if(notifEnabled){notifBtn.textContent='Notify ON';notifBtn.className='notif-toggle on'}
+    else{notifBtn.textContent='Notify OFF';notifBtn.className='notif-toggle'}
+  }
+  updateNotifBtn();
+
+  notifBtn.addEventListener('click', function(){
+    if(!notifEnabled){
+      if('Notification' in window){
+        Notification.requestPermission().then(function(perm){
+          if(perm==='granted'){notifEnabled=true;localStorage.setItem('picky_notif','on');updateNotifBtn()}
+        });
+      }
+    } else {
+      notifEnabled=false;localStorage.setItem('picky_notif','off');updateNotifBtn();
+    }
+  });
+
+  function playAlertSound(){
+    try{
+      var ctx=new(window.AudioContext||window.webkitAudioContext)();
+      var o=ctx.createOscillator();var g=ctx.createGain();
+      o.connect(g);g.connect(ctx.destination);
+      o.frequency.value=880;o.type='sine';
+      g.gain.setValueAtTime(0.3,ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.01,ctx.currentTime+0.3);
+      o.start(ctx.currentTime);o.stop(ctx.currentTime+0.3);
+    }catch(e){}
+  }
+
+  function checkNewAlerts(alerts){
+    if(!notifEnabled) return;
+    var newIds={};
+    for(var i=0;i<alerts.length;i++){
+      var a=alerts[i];
+      var id=a.timestamp+a.metric+a.severity;
+      newIds[id]=true;
+      if(!prevAlertIds[id]&&(a.severity==='CRITICAL'||a.severity==='SECURITY')){
+        try{new Notification('Picky Alert',{body:'['+a.severity+'] '+a.message,tag:id})}catch(e){}
+        playAlertSound();
+      }
+    }
+    prevAlertIds=newIds;
+  }
+
+  // -- "Updated X seconds ago" counter --
   setInterval(function(){
     var sec = Math.round((Date.now() - lastUpdate) / 1000);
     var el = document.getElementById('ago');
     if(el) el.textContent = sec + 's ago';
   }, 1000);
 
-  // AJAX polling every 10 seconds.
+  // -- AJAX polling every 10 seconds --
   setInterval(function(){
     fetch('/api/metrics').then(function(r){return r.json()}).then(function(metrics){
       updateMetrics(metrics);
@@ -439,12 +608,30 @@ tr:hover td{background:#ffffff06}
       if(el) el.textContent = new Date().toLocaleTimeString('en-GB',{hour12:false});
     }).catch(function(){});
     fetch('/api/alerts').then(function(r){return r.json()}).then(function(alerts){
-      updateAlerts(alerts);
+      allAlerts=alerts;
+      checkNewAlerts(alerts);
+      renderFilteredAlerts();
     }).catch(function(){});
     fetch('/api/metrics/history').then(function(r){return r.json()}).then(function(hist){
+      historyData=hist;
       renderSparklines(hist);
     }).catch(function(){});
   }, 10000);
+
+  // Immediate alert fetch so filters work before first poll.
+  fetch('/api/alerts').then(function(r){return r.json()}).then(function(alerts){
+    allAlerts=alerts;
+    renderFilteredAlerts();
+  }).catch(function(){});
+
+  // Container polling every 30 seconds.
+  function pollContainers(){
+    fetch('/api/containers').then(function(r){return r.json()}).then(function(c){
+      renderContainers(c);
+    }).catch(function(){});
+  }
+  pollContainers();
+  setInterval(pollContainers, 30000);
 
   var metricOrder = ['cpu_usage','memory_usage','disk_usage','swap_usage','cpu_temp','load_1m','inode_usage'];
   var metricNames = {cpu_usage:'CPU',memory_usage:'Memory',disk_usage:'Disk',swap_usage:'Swap',cpu_temp:'Temperature',load_1m:'Load (1m)',inode_usage:'Inode'};
@@ -497,49 +684,230 @@ tr:hover td{background:#ffffff06}
     grid.innerHTML = html;
     var dot = document.querySelector('.status-dot');
     if(dot){dot.className='status-dot '+worst}
+    // Re-render sparklines after DOM update.
+    renderSparklines(historyData);
   }
 
-  function updateAlerts(alerts){
-    // alerts is sorted oldest→newest from API, we want newest first, max 20.
-    var recent = alerts.slice(-20).reverse();
+  // -- Alert Filter/Search --
+  var filterBar = document.getElementById('alert-filter-bar');
+  if(filterBar){
+    filterBar.addEventListener('click',function(e){
+      if(e.target.classList.contains('filter-btn')){
+        filterBar.querySelectorAll('.filter-btn').forEach(function(b){b.classList.remove('active')});
+        e.target.classList.add('active');
+        currentFilter=e.target.getAttribute('data-filter');
+        renderFilteredAlerts();
+      }
+    });
+  }
+  var searchInput=document.getElementById('alert-search');
+  if(searchInput){
+    searchInput.addEventListener('input',function(){
+      currentSearch=this.value.toLowerCase();
+      renderFilteredAlerts();
+    });
+  }
+
+  function renderFilteredAlerts(){
+    if(allAlerts.length===0) return;
+    var recent = allAlerts.slice(-20).reverse();
     var secHtml='', alertHtml='';
     var secCount=0, alertCount=0;
     for(var i=0;i<recent.length;i++){
       var a=recent[i];
       var sev=a.severity||'INFO';
       var c=sev.toLowerCase();
-      if(c==='security') c='security';
       var ts=a.timestamp?new Date(a.timestamp).toLocaleString('en-GB',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).replace(',',''):'';
-      var row='<tr><td>'+ts+'</td><td><span class="sev '+c+'">'+sev+'</span></td><td class="hide-mobile">'+(a.metric||'')+'</td><td class="msg-cell">'+(a.message||'')+'</td></tr>';
-      if(sev==='SECURITY'){secHtml+=row;secCount++}
-      else{alertHtml+=row;alertCount++}
+      var row='<tr><td>'+ts+'</td><td><span class="sev '+c+'">'+sev+'</span></td><td class="hide-mobile">'+escHtml(a.metric||'')+'</td><td class="msg-cell">'+escHtml(a.message||'')+'</td></tr>';
+      // Security events always go to their own section (filter/search don't hide them).
+      if(sev==='SECURITY'){
+        if(currentSearch&&(a.metric||'').toLowerCase().indexOf(currentSearch)===-1&&(a.message||'').toLowerCase().indexOf(currentSearch)===-1) continue;
+        secHtml+=row;secCount++;
+      } else {
+        // Apply filter to non-security alerts only.
+        if(currentFilter!=='all'&&currentFilter!=='security'&&c!==currentFilter) continue;
+        if(currentFilter==='security') continue;
+        if(currentSearch&&(a.metric||'').toLowerCase().indexOf(currentSearch)===-1&&(a.message||'').toLowerCase().indexOf(currentSearch)===-1) continue;
+        alertHtml+=row;alertCount++;
+      }
     }
     // Update security section.
     var secSection = document.getElementById('security-section');
     if(secCount>0){
       if(!secSection){
         var sections=document.querySelector('.sections');
+        var alertSec=document.getElementById('alerts-section');
         var div=document.createElement('div');
         div.className='section';div.id='security-section';
-        sections.insertBefore(div, sections.firstChild);
+        sections.insertBefore(div, alertSec);
         secSection=div;
       }
       secSection.innerHTML='<h2><span class="icon">&#x26A0;</span> Security Events <span class="count">'+secCount+'</span></h2><table><tr><th>Time</th><th>Severity</th><th class="hide-mobile">Source</th><th>Message</th></tr>'+secHtml+'</table>';
     } else if(secSection){
       secSection.remove();
     }
-    // Update alerts section.
+    // Update alerts table.
     var alertSection=document.getElementById('alerts-section');
-    if(alertSection){
-      var countSpan=alertCount?'<span class="count">'+alertCount+'</span>':'';
-      if(alertCount>0){
-        alertSection.innerHTML='<h2><span class="icon">&#x1F514;</span> Recent Alerts '+countSpan+'</h2><table><tr><th>Time</th><th>Severity</th><th class="hide-mobile">Metric</th><th>Message</th></tr>'+alertHtml+'</table>';
-      } else {
-        alertSection.innerHTML='<h2><span class="icon">&#x1F514;</span> Recent Alerts</h2><p class="empty">No alerts</p>';
+    if(!alertSection) return;
+    var tableEl=document.getElementById('alerts-table');
+    if(alertCount>0){
+      if(!tableEl){
+        var p=alertSection.querySelector('.empty');
+        if(p) p.remove();
+        tableEl=document.createElement('table');tableEl.id='alerts-table';
+        alertSection.appendChild(tableEl);
       }
+      tableEl.innerHTML='<tr><th>Time</th><th>Severity</th><th class="hide-mobile">Metric</th><th>Message</th></tr>'+alertHtml;
+    } else if(tableEl){
+      tableEl.innerHTML='<tr><th>Time</th><th>Severity</th><th class="hide-mobile">Metric</th><th>Message</th></tr>';
+    }
+    // Update count badge in heading.
+    var h2=alertSection.querySelector('h2');
+    if(h2){
+      var badge=h2.querySelector('.count');
+      if(alertCount>0){
+        if(!badge){badge=document.createElement('span');badge.className='count';h2.appendChild(badge)}
+        badge.textContent=alertCount;
+      }else if(badge){badge.remove()}
     }
   }
 
+  // -- Containers --
+  function renderContainers(containers){
+    var grid=document.getElementById('container-grid');
+    var countEl=document.getElementById('container-count');
+    if(!grid) return;
+    if(!containers||containers.length===0){
+      grid.innerHTML='<p class="empty">No containers</p>';
+      if(countEl) countEl.textContent='0';
+      return;
+    }
+    if(countEl) countEl.textContent=containers.length;
+    var html='';
+    for(var i=0;i<containers.length;i++){
+      var c=containers[i];
+      html+='<div class="container-card"><span class="container-badge '+escHtml(c.state)+'"></span><div><div class="container-name">'+escHtml(c.name)+'</div><div class="container-status">'+escHtml(c.status)+'</div></div></div>';
+    }
+    grid.innerHTML=html;
+  }
+
+  // -- Interactive Chart Modal --
+  var chartModal=document.getElementById('chart-modal');
+  var chartSvg=document.getElementById('chart-svg');
+  var chartTooltip=document.getElementById('chart-tooltip');
+  var chartTitle=document.getElementById('chart-title');
+  var chartRange=document.getElementById('chart-range');
+  var currentChartMetric='';
+  var currentChartHours=24;
+
+  document.getElementById('metrics-grid').addEventListener('click',function(e){
+    var card=e.target.closest('.card[data-metric]');
+    if(!card) return;
+    var key=card.getAttribute('data-metric');
+    var label=metricNames[key]||key;
+    currentChartMetric=key;
+    chartTitle.textContent=label+' History';
+    chartRange.querySelectorAll('button').forEach(function(b){b.classList.toggle('active',parseInt(b.getAttribute('data-hours'))===currentChartHours)});
+    // Fetch full 24h history for chart modal.
+    fetch('/api/metrics/history?limit=8640').then(function(r){return r.json()}).then(function(hist){
+      fullHistoryData=hist;
+      drawChart();
+    }).catch(function(){drawChart()});
+    chartModal.classList.add('active');
+  });
+
+  document.getElementById('chart-close').addEventListener('click',function(){chartModal.classList.remove('active')});
+  chartModal.addEventListener('click',function(e){if(e.target===chartModal)chartModal.classList.remove('active')});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')chartModal.classList.remove('active')});
+
+  chartRange.addEventListener('click',function(e){
+    if(e.target.tagName!=='BUTTON') return;
+    currentChartHours=parseInt(e.target.getAttribute('data-hours'));
+    chartRange.querySelectorAll('button').forEach(function(b){b.classList.remove('active')});
+    e.target.classList.add('active');
+    drawChart();
+  });
+
+  function drawChart(){
+    var samples=(fullHistoryData[currentChartMetric]||historyData[currentChartMetric]);
+    if(!samples||samples.length<2){chartSvg.innerHTML='<text x="300" y="150" text-anchor="middle" fill="#475569" font-size="14">No data</text>';return}
+    var cutoff=Date.now()-currentChartHours*3600000;
+    var pts=samples.filter(function(s){return new Date(s.t).getTime()>=cutoff});
+    if(pts.length<2){chartSvg.innerHTML='<text x="300" y="150" text-anchor="middle" fill="#475569" font-size="14">Not enough data</text>';return}
+
+    var W=600,H=300,pad={t:20,r:20,b:30,l:45};
+    var cw=W-pad.l-pad.r,ch=H-pad.t-pad.b;
+    var vals=pts.map(function(s){return s.v});
+    var times=pts.map(function(s){return new Date(s.t).getTime()});
+    var mn=Math.min.apply(null,vals),mx=Math.max.apply(null,vals);
+    if(mx===mn){mx=mn+10;mn=mn>5?mn-5:0}
+    var tMin=times[0],tMax=times[times.length-1];
+    if(tMax===tMin) tMax=tMin+1;
+
+    function sx(t){return pad.l+((t-tMin)/(tMax-tMin))*cw}
+    function sy(v){return pad.t+ch-((v-mn)/(mx-mn))*ch}
+
+    var svg='';
+    // Y axis labels.
+    for(var yi=0;yi<=4;yi++){
+      var yv=mn+(mx-mn)*(yi/4);
+      var yy=sy(yv);
+      svg+='<line x1="'+pad.l+'" y1="'+yy+'" x2="'+(W-pad.r)+'" y2="'+yy+'" stroke="#334155" stroke-width="0.5"/>';
+      svg+='<text x="'+(pad.l-6)+'" y="'+(yy+4)+'" text-anchor="end" fill="#64748b" font-size="10">'+yv.toFixed(1)+'</text>';
+    }
+    // X axis labels.
+    var xlabels=5;
+    for(var xi=0;xi<=xlabels;xi++){
+      var xt=tMin+(tMax-tMin)*(xi/xlabels);
+      var d=new Date(xt);
+      svg+='<text x="'+sx(xt)+'" y="'+(H-5)+'" text-anchor="middle" fill="#64748b" font-size="10">'+d.getHours()+':'+('0'+d.getMinutes()).slice(-2)+'</text>';
+    }
+    // Threshold lines.
+    var th=thresholds[currentChartMetric];
+    if(th){
+      if(th[0]>=mn&&th[0]<=mx){
+        var yw=sy(th[0]);
+        svg+='<line x1="'+pad.l+'" y1="'+yw+'" x2="'+(W-pad.r)+'" y2="'+yw+'" stroke="#fbbf24" stroke-width="1" stroke-dasharray="4,3"/>';
+      }
+      if(th[1]>=mn&&th[1]<=mx){
+        var yc=sy(th[1]);
+        svg+='<line x1="'+pad.l+'" y1="'+yc+'" x2="'+(W-pad.r)+'" y2="'+yc+'" stroke="#f87171" stroke-width="1" stroke-dasharray="4,3"/>';
+      }
+    }
+    // Data path.
+    var pathD='M';
+    for(var i=0;i<pts.length;i++){
+      pathD+=sx(times[i]).toFixed(1)+','+sy(vals[i]).toFixed(1)+(i<pts.length-1?' L':'');
+    }
+    svg+='<path d="'+pathD+'" fill="none" stroke="#3b82f6" stroke-width="1.5" stroke-linejoin="round"/>';
+    // Invisible rect for hover.
+    svg+='<rect id="chart-hover-area" x="'+pad.l+'" y="'+pad.t+'" width="'+cw+'" height="'+ch+'" fill="transparent"/>';
+    chartSvg.innerHTML=svg;
+
+    // Hover interaction.
+    var hoverArea=document.getElementById('chart-hover-area');
+    hoverArea.addEventListener('mousemove',function(ev){
+      var rect=chartSvg.getBoundingClientRect();
+      var mouseX=ev.clientX-rect.left;
+      var scaleX=600/rect.width;
+      var svgX=mouseX*scaleX;
+      var t=tMin+((svgX-pad.l)/cw)*(tMax-tMin);
+      // Find nearest point.
+      var best=0,bestDist=Infinity;
+      for(var j=0;j<times.length;j++){
+        var dist=Math.abs(times[j]-t);
+        if(dist<bestDist){bestDist=dist;best=j}
+      }
+      var dt=new Date(times[best]);
+      chartTooltip.style.display='block';
+      chartTooltip.style.left=(mouseX+10)+'px';
+      chartTooltip.style.top=(ev.clientY-rect.top-30)+'px';
+      chartTooltip.textContent=vals[best].toFixed(1)+' @ '+dt.getHours()+':'+('0'+dt.getMinutes()).slice(-2)+':'+('0'+dt.getSeconds()).slice(-2);
+    });
+    hoverArea.addEventListener('mouseleave',function(){chartTooltip.style.display='none'});
+  }
+
+  // -- Sparklines --
   function renderSparklines(hist){
     var cards=document.querySelectorAll('.card[data-metric]');
     for(var i=0;i<cards.length;i++){
@@ -548,7 +916,6 @@ tr:hover td{background:#ffffff06}
       if(!samples||samples.length<2) continue;
       var sparkEl=cards[i].querySelector('.spark');
       if(!sparkEl) continue;
-      // Take last 60 samples (10 minutes at 10s interval).
       var pts=samples.slice(-60);
       var vals=pts.map(function(s){return s.v});
       var mn=Math.min.apply(null,vals);
@@ -566,8 +933,13 @@ tr:hover td{background:#ffffff06}
     }
   }
 
+  function escHtml(s){
+    var d=document.createElement('div');d.textContent=s||'';return d.innerHTML;
+  }
+
   // Initial sparkline load.
   fetch('/api/metrics/history').then(function(r){return r.json()}).then(function(hist){
+    historyData=hist;
     renderSparklines(hist);
   }).catch(function(){});
 })();

@@ -42,7 +42,7 @@ func testThresholds() config.ThresholdsConfig {
 
 func TestHealthEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds(), nil)
+	dash := New("testhost", engine, testThresholds(), nil, nil)
 
 	req := httptest.NewRequest("GET", "/health", nil)
 	w := httptest.NewRecorder()
@@ -71,7 +71,7 @@ func TestHealthEndpoint(t *testing.T) {
 
 func TestAPIMetricsEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds(), nil)
+	dash := New("testhost", engine, testThresholds(), nil, nil)
 
 	req := httptest.NewRequest("GET", "/api/metrics", nil)
 	w := httptest.NewRecorder()
@@ -95,7 +95,7 @@ func TestAPIMetricsEndpoint(t *testing.T) {
 
 func TestAPIAlertsEndpoint(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds(), nil)
+	dash := New("testhost", engine, testThresholds(), nil, nil)
 
 	req := httptest.NewRequest("GET", "/api/alerts", nil)
 	w := httptest.NewRecorder()
@@ -112,9 +112,29 @@ func TestAPIAlertsEndpoint(t *testing.T) {
 	}
 }
 
+func TestAPIContainersEndpoint(t *testing.T) {
+	engine := newTestEngine()
+	// nil dockerScanner should return empty array.
+	dash := New("testhost", engine, testThresholds(), nil, nil)
+
+	req := httptest.NewRequest("GET", "/api/containers", nil)
+	w := httptest.NewRecorder()
+
+	dash.Handler().ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("/api/containers returned status %d, want %d", w.Code, http.StatusOK)
+	}
+
+	body := w.Body.String()
+	if body != "[]" {
+		t.Errorf("/api/containers with nil docker scanner = %q, want []", body)
+	}
+}
+
 func TestIndexPage(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds(), nil)
+	dash := New("testhost", engine, testThresholds(), nil, nil)
 
 	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
@@ -137,11 +157,23 @@ func TestIndexPage(t *testing.T) {
 	if !strings.Contains(body, "Picky") {
 		t.Error("index page missing title")
 	}
+	if !strings.Contains(body, "notif-toggle") {
+		t.Error("index page missing notification toggle")
+	}
+	if !strings.Contains(body, "container-grid") {
+		t.Error("index page missing containers section")
+	}
+	if !strings.Contains(body, "chart-modal") {
+		t.Error("index page missing chart modal")
+	}
+	if !strings.Contains(body, "alert-filter-bar") {
+		t.Error("index page missing alert filter bar")
+	}
 }
 
 func TestIndexPage_NotFound(t *testing.T) {
 	engine := newTestEngine()
-	dash := New("testhost", engine, testThresholds(), nil)
+	dash := New("testhost", engine, testThresholds(), nil, nil)
 
 	req := httptest.NewRequest("GET", "/nonexistent", nil)
 	w := httptest.NewRecorder()
@@ -155,7 +187,7 @@ func TestIndexPage_NotFound(t *testing.T) {
 
 func TestMetricClass(t *testing.T) {
 	engine := newTestEngine()
-	d := New("testhost", engine, testThresholds(), nil)
+	d := New("testhost", engine, testThresholds(), nil, nil)
 
 	tests := []struct {
 		name  string
@@ -196,4 +228,3 @@ func TestSeverityClass(t *testing.T) {
 		}
 	}
 }
-

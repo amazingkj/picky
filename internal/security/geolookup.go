@@ -58,10 +58,19 @@ func (c *GeoCache) Lookup(ip string) (GeoResult, error) {
 		return GeoResult{}, err
 	}
 
+	now := time.Now()
 	c.mu.Lock()
 	c.entries[ip] = geoCacheEntry{
 		result:  result,
-		expires: time.Now().Add(c.ttl),
+		expires: now.Add(c.ttl),
+	}
+	// Evict expired entries to prevent unbounded growth.
+	if len(c.entries) > 100 {
+		for k, e := range c.entries {
+			if now.After(e.expires) {
+				delete(c.entries, k)
+			}
+		}
 	}
 	c.mu.Unlock()
 

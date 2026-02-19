@@ -8,11 +8,13 @@ import (
 	"github.com/shirou/gopsutil/v4/sensors"
 )
 
-// CPU 패키지 온도 센서 키 (우선순위 순)
+// CPU 온도 센서 키 (우선순위 순).
+// coretemp 센서를 x86_pkg_temp보다 우선 사용 — x86_pkg_temp는 thermal_zone에서
+// 읽히며 CPU burst 시 순간 과온을 보고하는 문제가 있음.
 var cpuTempSensorKeys = []string{
-	"x86_pkg_temp",
-	"coretemp_packageid0",
 	"coretemp_package_id_0",
+	"coretemp_packageid0",
+	"x86_pkg_temp",
 }
 
 type TempCollector struct{}

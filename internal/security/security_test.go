@@ -21,7 +21,7 @@ func TestSSHScanner_AuthorizedKeysChange(t *testing.T) {
 	os.MkdirAll(sshDir, 0700)
 	os.WriteFile(filepath.Join(sshDir, "authorized_keys"), []byte("ssh-rsa AAAA testkey"), 0600)
 
-	s := NewSSHScanner(filepath.Join(dir, "auth.log"), []string{"authorized_keys"}, nil, 10, 5*time.Minute, nil, nil)
+	s := NewSSHScanner(filepath.Join(dir, "auth.log"), []string{"authorized_keys"}, nil, 10, 5*time.Minute, nil, nil, nil)
 	s.SetHomeDirs([]string{dir})
 
 	// First scan: baseline, no findings.
@@ -63,7 +63,7 @@ func TestSSHScanner_SystemFileChange(t *testing.T) {
 	passwdFile := filepath.Join(dir, "passwd")
 	os.WriteFile(passwdFile, []byte("root:x:0:0:root:/root:/bin/bash"), 0644)
 
-	s := NewSSHScanner(filepath.Join(dir, "auth.log"), nil, []string{passwdFile}, 10, 5*time.Minute, nil, nil)
+	s := NewSSHScanner(filepath.Join(dir, "auth.log"), nil, []string{passwdFile}, 10, 5*time.Minute, nil, nil, nil)
 
 	// First scan: baseline.
 	findings := s.checkSystemFiles()
@@ -100,7 +100,7 @@ func TestSSHScanner_LoginFailures(t *testing.T) {
 	}
 	os.WriteFile(authLog, []byte(lines), 0644)
 
-	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil, nil)
 
 	findings, err := s.checkLogins()
 	if err != nil {
@@ -124,7 +124,7 @@ func TestSSHScanner_LoginFailuresBelowThreshold(t *testing.T) {
 		now.Format("Jan  2 15:04:05"))
 	os.WriteFile(authLog, []byte(lines), 0644)
 
-	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil, nil)
 
 	findings, err := s.checkLogins()
 	if err != nil {
@@ -147,7 +147,7 @@ func TestSSHScanner_LogOffsetTracking(t *testing.T) {
 	// Write 5 failures.
 	os.WriteFile(authLog, []byte(strings.Repeat(line, 5)), 0644)
 
-	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil, nil)
 
 	// First read: 5 failures.
 	s.checkLogins()
@@ -949,7 +949,7 @@ func TestSSHScanner_LoginSuccess_NewIP(t *testing.T) {
 		now.Format("Jan  2 15:04:05"))
 	os.WriteFile(authLog, []byte(line), 0644)
 
-	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil, nil)
 	findings, err := s.checkLogins()
 	if err != nil {
 		t.Fatal(err)
@@ -977,7 +977,7 @@ func TestSSHScanner_LoginSuccess_KnownIP(t *testing.T) {
 		now.Format("Jan  2 15:04:05"))
 	os.WriteFile(authLog, []byte(line), 0644)
 
-	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil)
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil, nil)
 
 	// First scan: new IP.
 	s.checkLogins()
@@ -994,6 +994,56 @@ func TestSSHScanner_LoginSuccess_KnownIP(t *testing.T) {
 		if f.Scanner == "ssh_login_success" {
 			t.Error("expected no finding for known IP")
 		}
+	}
+}
+
+func TestSSHScanner_WhitelistIP(t *testing.T) {
+	dir := t.TempDir()
+	authLog := filepath.Join(dir, "auth.log")
+
+	now := time.Now()
+	// Login from a whitelisted Azure IP.
+	line := fmt.Sprintf("%s server sshd[1234]: Accepted publickey for deploy from 20.171.125.208 port 22 ssh2\n",
+		now.Format("Jan  2 15:04:05"))
+	os.WriteFile(authLog, []byte(line), 0644)
+
+	whitelist := []string{"20.171.0.0/16", "172.212.0.0/16"}
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil, whitelist)
+	findings, err := s.checkLogins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range findings {
+		if f.Scanner == "ssh_login_success" {
+			t.Errorf("whitelisted IP should not generate ssh_login_success, got: %s", f.Message)
+		}
+	}
+}
+
+func TestSSHScanner_WhitelistIP_NonWhitelisted(t *testing.T) {
+	dir := t.TempDir()
+	authLog := filepath.Join(dir, "auth.log")
+
+	now := time.Now()
+	// Login from a non-whitelisted IP.
+	line := fmt.Sprintf("%s server sshd[1234]: Accepted publickey for attacker from 203.0.113.50 port 22 ssh2\n",
+		now.Format("Jan  2 15:04:05"))
+	os.WriteFile(authLog, []byte(line), 0644)
+
+	whitelist := []string{"20.171.0.0/16"}
+	s := NewSSHScanner(authLog, nil, nil, 10, 5*time.Minute, nil, nil, whitelist)
+	findings, err := s.checkLogins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range findings {
+		if f.Scanner == "ssh_login_success" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("non-whitelisted IP should still generate ssh_login_success")
 	}
 }
 

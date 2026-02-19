@@ -151,12 +151,12 @@ func TestFindCPUPackageTemp(t *testing.T) {
 			wantFound: true,
 		},
 		{
-			name: "priority: x86_pkg_temp over coretemp",
+			name: "priority: coretemp over x86_pkg_temp",
 			temps: []sensors.TemperatureStat{
 				{SensorKey: "coretemp_packageid0", Temperature: 50.0},
 				{SensorKey: "x86_pkg_temp", Temperature: 65.0},
 			},
-			wantTemp:  65.0,
+			wantTemp:  50.0,
 			wantFound: true,
 		},
 		{

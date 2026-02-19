@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,7 @@ type SSHScanner struct {
 	failWindow       time.Duration
 	allowedCountries []string // country codes allowed for SSH login (empty = no restriction)
 	geoCache         *GeoCache
+	whitelistNets    []*net.IPNet // CIDR networks to exclude from SSH login alerts
 
 	mu         sync.Mutex
 	knownFiles map[string]fileState // file path -> state
@@ -37,7 +39,34 @@ type SSHScanner struct {
 	knownIPs   map[string]bool // IPs seen in successful SSH logins
 }
 
-func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles []string, failThreshold int, failWindow time.Duration, allowedCountries []string, geoCache *GeoCache) *SSHScanner {
+func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles []string, failThreshold int, failWindow time.Duration, allowedCountries []string, geoCache *GeoCache, whitelistIPs []string) *SSHScanner {
+	var nets []*net.IPNet
+	for _, entry := range whitelistIPs {
+		if !strings.Contains(entry, "/") {
+			// Bare IP — convert to /32 or /128.
+			ip := net.ParseIP(entry)
+			if ip == nil {
+				log.Warn().Str("ip", entry).Msg("ssh: invalid whitelist IP, skipping")
+				continue
+			}
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		} else {
+			_, cidr, err := net.ParseCIDR(entry)
+			if err != nil {
+				log.Warn().Str("cidr", entry).Err(err).Msg("ssh: invalid whitelist CIDR, skipping")
+				continue
+			}
+			nets = append(nets, cidr)
+		}
+	}
+	if len(nets) > 0 {
+		log.Info().Int("count", len(nets)).Msg("ssh: whitelist networks loaded")
+	}
+
 	return &SSHScanner{
 		authLogPath:      authLogPath,
 		homeDirs:         []string{"/host/home", "/host/root"},
@@ -47,9 +76,24 @@ func NewSSHScanner(authLogPath string, watchUserFiles []string, systemWatchFiles
 		failWindow:       failWindow,
 		allowedCountries: allowedCountries,
 		geoCache:         geoCache,
+		whitelistNets:    nets,
 		knownFiles:       make(map[string]fileState),
 		knownIPs:         make(map[string]bool),
 	}
+}
+
+// isWhitelistedIP checks if an IP is in any of the configured whitelist CIDR ranges.
+func (s *SSHScanner) isWhitelistedIP(ipStr string) bool {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	for _, n := range s.whitelistNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetHomeDirs overrides the default home directories (for testing).
@@ -249,6 +293,12 @@ func (s *SSHScanner) checkLogins() ([]Finding, error) {
 	// Process successful logins from new IPs.
 	for _, e := range entries {
 		if !e.isAccept || e.ip == "" {
+			continue
+		}
+
+		// Skip whitelisted IPs (e.g. health check from CI/CD).
+		if s.isWhitelistedIP(e.ip) {
+			log.Debug().Str("ip", e.ip).Str("user", e.user).Msg("ssh: whitelisted IP login, skipping alert")
 			continue
 		}
 

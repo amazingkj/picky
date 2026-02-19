@@ -41,10 +41,14 @@ func (p *ProcessScanner) Name() string {
 }
 
 func (p *ProcessScanner) Interval() time.Duration {
-	return 30 * time.Second
+	return 60 * time.Second
 }
 
 func (p *ProcessScanner) Scan(ctx context.Context) ([]Finding, error) {
+	// Guard the entire scan with a 10s timeout to prevent blocking.
+	scanCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
 	now := time.Now()
 	var findings []Finding
 
@@ -53,7 +57,7 @@ func (p *ProcessScanner) Scan(ctx context.Context) ([]Finding, error) {
 		return nil, fmt.Errorf("read proc pids: %w", err)
 	}
 
-	psPIDs, err := p.getPsPIDs(ctx)
+	psPIDs, err := p.getPsPIDs(scanCtx)
 	if err != nil {
 		log.Warn().Err(err).Bool("nsenter", p.useNsenter).
 			Msg("process: failed to get ps PIDs, skipping hidden process check")
@@ -67,6 +71,9 @@ func (p *ProcessScanner) Scan(ctx context.Context) ([]Finding, error) {
 	}
 
 	for _, pid := range procPIDs {
+		if scanCtx.Err() != nil {
+			break
+		}
 		if psSet[pid] {
 			continue
 		}

@@ -53,6 +53,18 @@ security:
     - jenkins
   allowed_countries:           # SSH login geo restriction (empty = allow all)
     - KR
+  ssh_whitelist_ips:           # IPs/CIDRs to exclude from SSH login alerts (e.g. CI/CD health checks)
+    # Microsoft Azure IP ranges — narrow ranges covering observed health check IPs
+    # See https://www.microsoft.com/en-us/download/details.aspx?id=56519 for full list
+    - 4.246.0.0/16
+    - 13.83.0.0/16
+    - 20.168.0.0/14
+    - 52.160.0.0/14
+    - 64.236.0.0/16
+    - 74.249.0.0/16
+    - 135.232.0.0/16
+    - 172.172.0.0/15
+    - 172.212.0.0/16
 
 email:
   smtp_host: "smtp.gmail.com"

@@ -53,12 +53,18 @@ func (s *MetricStore) History(name string) []Sample {
 
 // AllHistory returns history for all metrics.
 func (s *MetricStore) AllHistory() map[string][]Sample {
+	return s.RecentHistory(0)
+}
+
+// RecentHistory returns at most limit samples per metric (most recent).
+// A limit of 0 returns all available data.
+func (s *MetricStore) RecentHistory(limit int) map[string][]Sample {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	out := make(map[string][]Sample, len(s.buffers))
 	for name, rb := range s.buffers {
-		out[name] = rb.Slice()
+		out[name] = rb.SliceLast(limit)
 	}
 	return out
 }
@@ -90,6 +96,11 @@ func (rb *ringBuffer) Add(s Sample) {
 }
 
 func (rb *ringBuffer) Slice() []Sample {
+	return rb.SliceLast(0)
+}
+
+// SliceLast returns the most recent n samples. A limit of 0 returns all.
+func (rb *ringBuffer) SliceLast(n int) []Sample {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 
@@ -97,9 +108,15 @@ func (rb *ringBuffer) Slice() []Sample {
 		return nil
 	}
 
-	out := make([]Sample, rb.count)
-	start := (rb.head - rb.count + rb.cap) % rb.cap
-	for i := 0; i < rb.count; i++ {
+	count := rb.count
+	if n > 0 && n < count {
+		count = n
+	}
+
+	out := make([]Sample, count)
+	// Start from the (count)-th element before head.
+	start := (rb.head - count + rb.cap) % rb.cap
+	for i := 0; i < count; i++ {
 		out[i] = rb.data[(start+i)%rb.cap]
 	}
 	return out

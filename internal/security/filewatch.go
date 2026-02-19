@@ -2,14 +2,23 @@ package security
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/jiin/picky/internal/alert"
 )
+
+const (
+	maxWalkDepth = 3    // max directory recursion depth
+	maxWalkFiles = 5000 // stop scanning after this many files
+)
+
+var errWalkLimitReached = errors.New("walk limit reached")
 
 // FilewatchScanner detects executable files in temporary directories.
 type FilewatchScanner struct {
@@ -82,14 +91,32 @@ func (f *FilewatchScanner) Scan(ctx context.Context) ([]Finding, error) {
 }
 
 func findExecutables(dir string) ([]string, error) {
+	cleanDir := filepath.Clean(dir)
 	var results []string
+	seen := 0
 
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(cleanDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // Skip inaccessible entries.
 		}
+
+		// Enforce depth limit.
+		if d.IsDir() && path != cleanDir {
+			rel := strings.TrimPrefix(path, cleanDir+string(os.PathSeparator))
+			depth := strings.Count(rel, string(os.PathSeparator)) + 1
+			if depth >= maxWalkDepth {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
 		if d.IsDir() {
 			return nil
+		}
+
+		seen++
+		if seen > maxWalkFiles {
+			return errWalkLimitReached
 		}
 
 		info, err := d.Info()
@@ -104,6 +131,10 @@ func findExecutables(dir string) ([]string, error) {
 
 		return nil
 	})
+
+	if errors.Is(err, errWalkLimitReached) {
+		err = nil
+	}
 
 	return results, err
 }

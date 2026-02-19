@@ -35,7 +35,7 @@ func NewServiceScanner(services []string, hostProc string) *ServiceScanner {
 }
 
 func (s *ServiceScanner) Name() string        { return "service" }
-func (s *ServiceScanner) Interval() time.Duration { return 30 * time.Second }
+func (s *ServiceScanner) Interval() time.Duration { return 60 * time.Second }
 
 func (s *ServiceScanner) Scan(ctx context.Context) ([]Finding, error) {
 	if len(s.services) == 0 {

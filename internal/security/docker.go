@@ -25,6 +25,13 @@ type containerInfo struct {
 	Status string
 }
 
+// ContainerInfo is the public container info returned by ListContainers.
+type ContainerInfo struct {
+	Name   string `json:"name"`
+	State  string `json:"state"`
+	Status string `json:"status"`
+}
+
 func NewDockerScanner(socketPath string) *DockerScanner {
 	if socketPath == "" {
 		socketPath = "/var/run/docker.sock"
@@ -94,7 +101,7 @@ func (d *DockerScanner) Scan(ctx context.Context) ([]Finding, error) {
 }
 
 func (d *DockerScanner) listContainers(ctx context.Context) ([]containerInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://docker/v1.43/containers/json?all=true", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://docker/containers/json?all=true", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +122,23 @@ func (d *DockerScanner) listContainers(ctx context.Context) ([]containerInfo, er
 	}
 
 	return containers, nil
+}
+
+// ListContainers returns a snapshot of all Docker containers.
+func (d *DockerScanner) ListContainers(ctx context.Context) ([]ContainerInfo, error) {
+	containers, err := d.listContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ContainerInfo, 0, len(containers))
+	for _, c := range containers {
+		out = append(out, ContainerInfo{
+			Name:   containerName(c),
+			State:  c.State,
+			Status: c.Status,
+		})
+	}
+	return out, nil
 }
 
 func containerName(c containerInfo) string {

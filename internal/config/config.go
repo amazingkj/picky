@@ -72,6 +72,7 @@ type SecurityConfig struct {
 	UFWBlockWindow    time.Duration `yaml:"ufw_block_window"`
 	WatchServices     []string      `yaml:"watch_services"`
 	AllowedCountries  []string      `yaml:"allowed_countries"`
+	SSHWhitelistIPs   []string      `yaml:"ssh_whitelist_ips"`
 }
 
 type EmailConfig struct {
